@@ -10,6 +10,7 @@ dist/
 __pycache__/
 *.so
 *~
+venv/
 
 # IDE
 .vscode/
@@ -26,3 +27,5 @@ runs/
 /garbages/
 /flagged/
 /experimental/
+untracked_files/
+audio_test/

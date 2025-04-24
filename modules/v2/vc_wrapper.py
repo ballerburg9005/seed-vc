@@ -4,6 +4,7 @@ import torchaudio
 import numpy as np
 from pydub import AudioSegment
 from hf_utils import load_custom_model_from_hf
+from typing import Optional
 
 DEFAULT_REPO_ID = "Plachta/Seed-VC"
 DEFAULT_CFM_CHECKPOINT = "v2/cfm_small.pth"
@@ -493,8 +494,9 @@ class VoiceConversionWrapper(torch.nn.Module):
     @torch.inference_mode()
     def convert_voice_with_streaming(
             self,
-            source_audio_path: str,
-            target_audio_path: str,
+            source_audio_path: Optional[str] = None,
+            target_audio_path: Optional[str] = None,
+            input_chunk: Optional[np.ndarray] = None,
             diffusion_steps: int = 30,
             length_adjust: float = 1.0,
             intelligebility_cfg_rate: float = 0.7,
@@ -514,6 +516,7 @@ class VoiceConversionWrapper(torch.nn.Module):
         Args:
             source_audio_path: Path to source audio file
             target_audio_path: Path to target audio file
+            input_chunk: Optional in-memory 16kHz chunk
             diffusion_steps: Number of diffusion steps (default: 30)
             length_adjust: Length adjustment factor (default: 1.0)
             intelligebility_cfg_rate: CFG rate for intelligibility (default: 0.7)
@@ -529,21 +532,30 @@ class VoiceConversionWrapper(torch.nn.Module):
             If stream_output is True, yields (mp3_bytes, full_audio) tuples
             If stream_output is False, returns the full audio as a numpy array
         """
-        # Load audio
-        source_wave = librosa.load(source_audio_path, sr=self.sr)[0]
+        # make sure diffusion_steps is an int (linspace needs an integer number of steps)
+        diffusion_steps = int(diffusion_steps)
+
+        # 1) If the GUI passed us an in-memory 16kHz chunk, use it…
+        if input_chunk is not None:
+            source_wave_16k = input_chunk
+        else:
+            # otherwise load full-rate audio from disk and resample to 16kHz
+            source_wave = librosa.load(source_audio_path, sr=self.sr)[0]
+            source_wave_16k = librosa.resample(
+                source_wave, orig_sr=self.sr, target_sr=16000
+            )
+        # always load target from disk (we need the file for reference style)
         target_wave = librosa.load(target_audio_path, sr=self.sr)[0]
-        
-        # Limit target audio to 25 seconds
-        target_wave = target_wave[:self.sr * (self.dit_max_context_len - 5)]
-        
-        source_wave_tensor = torch.tensor(source_wave).unsqueeze(0).float().to(device)
-        target_wave_tensor = torch.tensor(target_wave).unsqueeze(0).float().to(device)
+        target_wave = target_wave[: self.sr * (self.dit_max_context_len - 5)]
+        target_wave_16k = librosa.resample(
+            target_wave, orig_sr=self.sr, target_sr=16000
+        )
+
+        source_wave_tensor = torch.tensor(source_wave_16k).unsqueeze(0).to(device)
+        target_wave_tensor = torch.tensor(target_wave_16k).unsqueeze(0).to(device)
 
         # Resample to 16kHz for feature extraction
-        source_wave_16k = librosa.resample(source_wave, orig_sr=self.sr, target_sr=16000)
-        target_wave_16k = librosa.resample(target_wave, orig_sr=self.sr, target_sr=16000)
-        source_wave_16k_tensor = torch.tensor(source_wave_16k).unsqueeze(0).to(device)
-        target_wave_16k_tensor = torch.tensor(target_wave_16k).unsqueeze(0).to(device)
+        # (now source_wave_16k / target_wave_16k already set above)
 
         # Compute mel spectrograms
         source_mel = self.mel_fn(source_wave_tensor)
@@ -557,10 +569,10 @@ class VoiceConversionWrapper(torch.nn.Module):
         
         with torch.autocast(device_type=device.type, dtype=dtype):
             # Compute content features
-            source_content_indices = self._process_content_features(source_wave_16k_tensor, is_narrow=False)
-            target_content_indices = self._process_content_features(target_wave_16k_tensor, is_narrow=False)
+            source_content_indices = self._process_content_features(source_wave_tensor, is_narrow=False)
+            target_content_indices = self._process_content_features(target_wave_tensor, is_narrow=False)
             # Compute style features
-            target_style = self.compute_style(target_wave_16k_tensor)
+            target_style = self.compute_style(target_wave_tensor)
             prompt_condition, _, = self.cfm_length_regulator(target_content_indices,
                                                              ylens=torch.LongTensor([target_mel_len]).to(device))
 
@@ -570,8 +582,8 @@ class VoiceConversionWrapper(torch.nn.Module):
         previous_chunk = None
         if convert_style:
             with torch.autocast(device_type=device.type, dtype=dtype):
-                source_narrow_indices = self._process_content_features(source_wave_16k_tensor, is_narrow=True)
-                target_narrow_indices = self._process_content_features(target_wave_16k_tensor, is_narrow=True)
+                source_narrow_indices = self._process_content_features(source_wave_tensor, is_narrow=True)
+                target_narrow_indices = self._process_content_features(target_wave_tensor, is_narrow=True)
             src_narrow_reduced, src_narrow_len = self.duration_reduction_func(source_narrow_indices[0], 1)
             tgt_narrow_reduced, tgt_narrow_len = self.duration_reduction_func(target_narrow_indices[0], 1)
             # Process src_narrow_reduced in chunks of max 1000 tokens

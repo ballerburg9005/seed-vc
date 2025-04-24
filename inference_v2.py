@@ -5,6 +5,10 @@ import yaml
 import soundfile as sf
 import time
 from modules.commons import str2bool
+from omegaconf import DictConfig
+import hydra
+from typing import Optional
+import numpy as np
 
 # Set up device and torch configurations
 if torch.cuda.is_available():
@@ -56,6 +60,7 @@ def convert_voice_v2(source_audio_path, target_audio_path, args):
     generator = vc_wrapper_v2.convert_voice_with_streaming(
         source_audio_path=source_audio_path,
         target_audio_path=target_audio_path,
+        input_chunk=None,
         diffusion_steps=args.diffusion_steps,
         length_adjust=args.length_adjust,
         intelligebility_cfg_rate=args.intelligibility_cfg_rate,

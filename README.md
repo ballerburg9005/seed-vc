@@ -1,4 +1,11 @@
-# Seed-VC  
+## Jarod Notes
+This fork adds in:
+- v1 seed-uvit-whisper-small-wavenet and seed-uvit-whisper-base to the **Realtime GUI**
+
+I haven't completely fleshed out the implementation of it, there still seem to be some bugs on inference maybe repeating and even though there is an option for v2 models, it doesn't work.  All of the modifications were done with cursor utilizing o4-mini, basing the inference off of the respective app.py files that already work for these models.
+
+# Seed-VC
+
 [![Hugging Face](https://img.shields.io/badge/🤗%20Hugging%20Face-Demo-blue)](https://huggingface.co/spaces/Plachta/Seed-VC)  [![arXiv](https://img.shields.io/badge/arXiv-2411.09943-<COLOR>.svg)](https://arxiv.org/abs/2411.09943)
 
 *English | [简体中文](README-ZH.md) | [日本語](README-JA.md)*  
