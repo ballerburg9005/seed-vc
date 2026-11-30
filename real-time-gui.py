@@ -17,7 +17,7 @@ import yaml
 from hf_utils import load_custom_model_from_hf
 from modules.commons import build_model, load_checkpoint, recursive_munch, str2bool
 from modules.live_audio import (
-    INPUT_CHANNELS, LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input,
+    AudioPeriods, INPUT_CHANNELS, LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input,
 )
 
 device = None
@@ -91,7 +91,7 @@ def custom_infer(model_set,
         prompt_f0 = None
         prompt_f0_median = None
         if f0_fn is not None:
-            prompt_f0 = torch.from_numpy(f0_fn(ori_waves_16k.cpu().numpy(), 0.03))[None]
+            prompt_f0 = torch.from_numpy(f0_fn(ori_waves_16k, 0.03))[None]
             voiced = prompt_f0[prompt_f0 > 1]
             if voiced.numel():
                 prompt_f0_median = voiced.median()
@@ -110,7 +110,7 @@ def custom_infer(model_set,
     cond_f0 = None
     if f0_fn is not None:
         # RMVPE is on a 10 ms grid, while the content encoder uses 20 ms.
-        pitch = torch.from_numpy(f0_fn(input_wav_res.cpu().numpy(), 0.03))
+        pitch = torch.from_numpy(f0_fn(input_wav_res, 0.03))
         pitch = pitch[2 * discarded_frames:2 * (discarded_frames + total_frames)]
         voiced = pitch > 1
         if auto_f0_adjust and prompt_f0_median is not None and voiced.any():
@@ -133,7 +133,7 @@ def custom_infer(model_set,
             progress=False,
         )
         vc_target = vc_target[:, :, mel2.size(-1) :]
-    vc_wave = vocoder_fn(vc_target.float()).flatten()
+        vc_wave = vocoder_fn(vc_target).flatten()
     output_len = return_length * sr // 50
     tail_len = skip_tail * sr // 50
     end = vc_wave.numel() - tail_len
@@ -1075,7 +1075,8 @@ if __name__ == "__main__":
             self.active_input_channel = None
             if self.function == "im":
                 self.gui_config.samplerate = self.get_device_samplerate()
-                self.block_frame = round(self.gui_config.samplerate * 0.04)
+                self.device_period = round(self.gui_config.samplerate / 50)
+                self.block_frame = 2 * self.device_period
                 self.conversion_context_frames = 0
                 self.start_stream()
                 return
@@ -1099,6 +1100,7 @@ if __name__ == "__main__":
             if self.gui_config.samplerate % 50:
                 raise ValueError("Choose an audio sample rate divisible by 50 Hz.")
             self.zc = self.gui_config.samplerate // 50  # 20 ms
+            self.device_period = self.zc
             self.resampler = tat.Resample(
                 orig_freq=self.gui_config.samplerate,
                 new_freq=16000,
@@ -1242,10 +1244,11 @@ if __name__ == "__main__":
                 self.live_audio = LiveAudio(
                     self.process_audio, self.block_frame, self.output_channels, self.gui_config.samplerate
                 )
+                self.audio_periods = AudioPeriods(self.live_audio, self.device_period, self.input_channels)
                 self.live_audio.start()
                 self.stream = sd.Stream(
                     callback=self.audio_callback,
-                    blocksize=self.block_frame,
+                    blocksize=self.device_period,
                     samplerate=self.gui_config.samplerate,
                     channels=(self.input_channels, self.output_channels),
                     dtype="float32",
@@ -1305,7 +1308,7 @@ if __name__ == "__main__":
             if status.input_overflow or status.output_underflow:
                 self.audio_errors += 1
             try:
-                self.live_audio.exchange(indata, outdata, status.input_overflow)
+                self.audio_periods.exchange(indata, outdata, status.input_overflow)
             except Exception as exc:
                 outdata.fill(0)
                 self.stream_error = f"Audio processing failed: {exc}"

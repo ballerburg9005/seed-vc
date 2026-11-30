@@ -4,7 +4,9 @@ from threading import Event
 
 import numpy as np
 
-from modules.live_audio import LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input
+from modules.live_audio import (
+    AudioPeriods, LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input,
+)
 
 
 class BlockBudgetTest(unittest.TestCase):
@@ -27,6 +29,33 @@ class InputChannelTest(unittest.TestCase):
         mono = np.array([[0.2], [0.4]], dtype=np.float32)
         for choice in ("Mix", "Left", "Right"):
             np.testing.assert_array_equal(select_mono_input(mono, choice), mono[:, 0])
+
+
+class AudioPeriodsTest(unittest.TestCase):
+    def test_device_periods_collect_and_play_complete_inference_blocks(self):
+        class FakeLive:
+            output_shape = (6, 2)
+
+            def __init__(self):
+                self.captures = []
+
+            def exchange(self, audio, out, overflow):
+                self.captures.append((audio.copy(), overflow))
+                out[:] = audio * 2
+
+        live = FakeLive()
+        periods = AudioPeriods(live, period=2, input_channels=1)
+        output = np.empty((2, 2), dtype=np.float32)
+        mic = np.arange(12, dtype=np.float32)[:, None]
+        for offset in range(0, 12, 2):
+            periods.exchange(mic[offset:offset + 2], output, input_overflow=offset == 2)
+            expected = np.zeros((2, 1)) if offset < 6 else 2 * mic[offset - 6:offset - 4]
+            np.testing.assert_array_equal(output, np.repeat(expected, 2, axis=1))
+
+        self.assertEqual(len(live.captures), 2)
+        for number, (captured, overflow) in enumerate(live.captures):
+            np.testing.assert_array_equal(captured, mic[number * 6:(number + 1) * 6])
+            self.assertEqual(overflow, number == 0)
 
 
 class LiveAudioTest(unittest.TestCase):

@@ -110,3 +110,29 @@ class LiveAudio:
             # sequence, covering results that arrive while it is filling a slot.
             if number + self.delay_blocks >= self.sequence:
                 self.playback.append((number, out))
+
+
+class AudioPeriods:
+    """Bridge short device callbacks to the model's larger inference blocks."""
+
+    def __init__(self, live, period, input_channels):
+        frames, output_channels = live.output_shape
+        if frames % period:
+            raise ValueError("The inference block must contain a whole number of device periods.")
+        self.live = live
+        self.input = np.empty((frames, input_channels), dtype=np.float32)
+        self.output = np.zeros((frames, output_channels), dtype=np.float32)
+        self.offset = 0
+        self.input_overflow = False
+
+    def exchange(self, indata, outdata, input_overflow=False):
+        end = self.offset + len(indata)
+        self.input[self.offset:end] = indata
+        outdata[:] = self.output[self.offset:end]
+        self.input_overflow |= input_overflow
+        if end == len(self.input):
+            self.live.exchange(self.input, self.output, self.input_overflow)
+            self.offset = 0
+            self.input_overflow = False
+        else:
+            self.offset = end
