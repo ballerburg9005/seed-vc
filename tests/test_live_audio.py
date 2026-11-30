@@ -4,7 +4,13 @@ from threading import Event
 
 import numpy as np
 
-from modules.live_audio import LiveAudio, input_peak_label, select_mono_input
+from modules.live_audio import LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input
+
+
+class BlockBudgetTest(unittest.TestCase):
+    def test_block_size_includes_headroom_and_rounds_up_to_audio_grid(self):
+        for measured_ms, expected_ms in ((100, 160), (251, 340), (1070, 1360), (2000, 2520)):
+            self.assertEqual(block_units_for_realtime(measured_ms) * 20, expected_ms)
 
 
 class InputChannelTest(unittest.TestCase):

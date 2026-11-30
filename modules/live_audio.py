@@ -1,6 +1,7 @@
 """Hand captured blocks to inference and play each result in its original slot."""
 
 from collections import deque
+from math import ceil
 from threading import Event, Thread
 
 import numpy as np
@@ -24,6 +25,11 @@ def input_peak_label(audio, mono):
 
     channels = " / ".join(format_peak(peak) for peak in np.max(np.abs(audio), axis=0))
     return f"{channels} → {format_peak(np.max(np.abs(mono)))} dBFS"
+
+
+def block_units_for_realtime(duration_ms):
+    """Return 20 ms block units with headroom for inference and scheduling."""
+    return ceil((duration_ms * 1.25 + 20) / 20)
 
 
 class LiveAudio:

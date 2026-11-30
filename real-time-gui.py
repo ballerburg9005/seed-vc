@@ -16,7 +16,9 @@ import yaml
 
 from hf_utils import load_custom_model_from_hf
 from modules.commons import build_model, load_checkpoint, recursive_munch, str2bool
-from modules.live_audio import INPUT_CHANNELS, LiveAudio, input_peak_label, select_mono_input
+from modules.live_audio import (
+    INPUT_CHANNELS, LiveAudio, block_units_for_realtime, input_peak_label, select_mono_input,
+)
 
 device = None
 HQ_CHECKPOINT = "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth"
@@ -453,6 +455,7 @@ if __name__ == "__main__":
             data = {
                 "sr_type": "sr_device" if self.args.hq else "sr_model",
                 "block_time": 0.5 if self.args.hq else 0.3,
+                "auto_fit_block": True,
                 "crossfade_length": 0.04,
                 "extra_time_ce": 2.5,
                 "extra_time": 0.5,
@@ -756,6 +759,11 @@ if __name__ == "__main__":
                                     default_value=data.get("block_time", 1.0),
                                     enable_events=True,
                                 ),
+                                sg.Checkbox(
+                                    "Fit block to inference speed", key="auto_fit_block",
+                                    default=data["auto_fit_block"],
+                                    tooltip="Benchmark at startup and grow the block when the model needs more time.",
+                                ),
                             ],
                             [
                                 sg.Text("Crossfade length"),
@@ -825,6 +833,10 @@ if __name__ == "__main__":
                         default=True,
                         enable_events=True,
                     ),
+                    sg.Text("Compute device"),
+                    sg.Text("—", key="compute_device"),
+                ],
+                [
                     sg.Text("Estimated delay (ms):"),
                     sg.Text("0", key="delay_time"),
                     sg.Text("Processing / block (ms):"),
@@ -936,10 +948,15 @@ if __name__ == "__main__":
                     try:
                         if not self.set_values(values):
                             continue
+                        if self.function == "vc":
+                            self.window["compute_device"].update(self.compute_device_name())
+                            self.window["infer_time"].update("Testing…")
+                            self.window.refresh()
                         self.start_vc()
                     except Exception as exc:
                         self.stop_stream()
                         traceback.print_exc()
+                        self.window["infer_time"].update("—")
                         sg.popup_error(f"Could not start audio: {exc}")
                         continue
                     if self.stream is not None:
@@ -962,6 +979,7 @@ if __name__ == "__main__":
                             "inference_cfg_rate": values["inference_cfg_rate"],
                             "max_prompt_length": values["max_prompt_length"],
                             "block_time": values["block_time"],
+                            "auto_fit_block": values["auto_fit_block"],
                             "crossfade_length": values["crossfade_length"],
                             "extra_time_ce": values["extra_time_ce"],
                             "extra_time": values["extra_time"],
@@ -982,6 +1000,10 @@ if __name__ == "__main__":
                             else f"{self.model_sample_rate} → {device_rate} Hz"
                         )
                         self.window["sr_stream"].update(rate_label)
+                        if self.function == "im":
+                            self.window["compute_device"].update("Input listening")
+                        elif self.gui_config.auto_fit_block:
+                            self.window["block_time"].update(self.block_frame / device_rate)
                         self.window["delay_time"].update(
                             int(np.round(self.delay_time * 1000))
                         )
@@ -1036,11 +1058,17 @@ if __name__ == "__main__":
             self.gui_config.inference_cfg_rate = values["inference_cfg_rate"]
             self.gui_config.max_prompt_length = values["max_prompt_length"]
             self.gui_config.block_time = values["block_time"]
+            self.gui_config.auto_fit_block = values["auto_fit_block"]
             self.gui_config.crossfade_time = values["crossfade_length"]
             self.gui_config.extra_time_ce = values["extra_time_ce"]
             self.gui_config.extra_time = values["extra_time"]
             self.gui_config.extra_time_right = values["extra_time_right"]
             return True
+
+        def compute_device_name(self):
+            if device.type == "cuda":
+                return f"CUDA · {torch.cuda.get_device_name(device)}"
+            return device.type.upper()
 
         def start_vc(self):
             self.input_channels, self.output_channels = self.get_device_channels()
@@ -1070,18 +1098,65 @@ if __name__ == "__main__":
             )
             if self.gui_config.samplerate % 50:
                 raise ValueError("Choose an audio sample rate divisible by 50 Hz.")
-            self.zc = self.gui_config.samplerate // 50  # block granularity
-            self.block_frame = (
-                int(
-                    np.round(
-                        self.gui_config.block_time
-                        * self.gui_config.samplerate
-                        / self.zc
-                    )
+            self.zc = self.gui_config.samplerate // 50  # 20 ms
+            self.resampler = tat.Resample(
+                orig_freq=self.gui_config.samplerate,
+                new_freq=16000,
+                dtype=torch.float32,
+            ).to(self.config.device)
+            self.resampler2 = None
+            if model_sr != self.gui_config.samplerate:
+                self.resampler2 = tat.Resample(model_sr, self.gui_config.samplerate).to(device)
+            if self.use_v2:
+                self.v2_prompt = self.v2_wrapper.prepare_live_prompt(
+                    torch.from_numpy(self.reference_wav).to(device)[None]
                 )
-                * self.zc
+            else:
+                # Reload conditioning when starting again, including edited reference files.
+                global prompt_condition
+                prompt_condition = None
+            units = round(self.gui_config.block_time * 50)
+            if self.gui_config.auto_fit_block:
+                self.fit_conversion_block(units)
+            else:
+                self.prepare_conversion_buffers(units)
+                self.render_block()
+            self.start_stream()
+
+        def fit_conversion_block(self, units):
+            sample = librosa.resample(
+                self.reference_wav, orig_sr=self.model_sample_rate, target_sr=self.gui_config.samplerate
             )
-            self.block_frame_16k = 320 * self.block_frame // self.zc
+            for _ in range(4):
+                self.prepare_conversion_buffers(units)
+                length = self.block_frame
+                capture = np.resize(sample, length)[:, None]
+                playback = np.empty((length, self.output_channels), dtype=np.float32)
+                # Build prompt conditioning and initialize kernels before measuring.
+                self.process_audio(capture, playback, True)
+                peak_ms = 0
+                for _ in range(2):
+                    self.process_audio(capture, playback, False)
+                    peak_ms = max(peak_ms, self.infer_time)
+                print(f"{self.compute_device_name()}: {peak_ms} ms processing / {units * 20} ms block")
+                required = block_units_for_realtime(peak_ms)
+                if required <= units:
+                    # Open the microphone with empty input history and a warm model.
+                    self.prepare_conversion_buffers(units)
+                    return
+                if required > 150:
+                    break
+                units = required
+
+            raise RuntimeError(
+                f"{self.compute_device_name()} needs more time per block. "
+                f"Last measured inference: {peak_ms} ms. "
+                "Try fewer diffusion steps, lower CFG, or the XLSR Tiny preset."
+            )
+
+        def prepare_conversion_buffers(self, units):
+            self.block_frame = units * self.zc
+            self.block_frame_16k = units * 320
             self.crossfade_frame = (
                 int(
                     np.round(
@@ -1150,24 +1225,6 @@ if __name__ == "__main__":
                 ** 2
             )
             self.fade_out_window: torch.Tensor = 1 - self.fade_in_window
-            self.resampler = tat.Resample(
-                orig_freq=self.gui_config.samplerate,
-                new_freq=16000,
-                dtype=torch.float32,
-            ).to(self.config.device)
-            self.resampler2 = None
-            if model_sr != self.gui_config.samplerate:
-                self.resampler2 = tat.Resample(model_sr, self.gui_config.samplerate).to(device)
-            if self.use_v2:
-                self.v2_prompt = self.v2_wrapper.prepare_live_prompt(
-                    torch.from_numpy(self.reference_wav).to(device)[None]
-                )
-            else:
-                # Reload conditioning when starting again, including edited reference files.
-                global prompt_condition
-                prompt_condition = None
-            self.render_block()
-            self.start_stream()
 
         def start_stream(self):
             global flag_vc
