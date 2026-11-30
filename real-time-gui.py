@@ -1,40 +1,37 @@
+import glob
 import os
 import sys
+
 from dotenv import load_dotenv
-import shutil
-import yaml
-import glob
 
 load_dotenv()
-
-os.environ["OMP_NUM_THREADS"] = "4"
+os.environ.setdefault("OMP_NUM_THREADS", "4")
 if sys.platform == "darwin":
-    os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-now_dir = os.getcwd()
-sys.path.append(now_dir)
-import multiprocessing
-import warnings
+import librosa
+import torch
+import torchaudio
 import yaml
 
-warnings.simplefilter("ignore")
-
-from tqdm import tqdm
-from modules.commons import *
-import librosa
-import torchaudio
-import torchaudio.compliance.kaldi as kaldi
-
 from hf_utils import load_custom_model_from_hf
-from inference_v2 import load_v2_models
+from modules.commons import build_model, load_checkpoint, recursive_munch, str2bool
 
-import os
-import sys
-import torch
-from modules.commons import str2bool
-from inference import adjust_f0_semitones
-# Load model and configuration
 device = None
+HQ_CHECKPOINT = "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth"
+V1_PRESETS = {
+    "V1 XLSR Tiny · 22.05 kHz": (
+        "DiT_uvit_tat_xlsr_ema.pth", "config_dit_mel_seed_uvit_xlsr_tiny.yml", False,
+    ),
+    "V1 Whisper Small · 22.05 kHz": (
+        "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
+        "config_dit_mel_seed_uvit_whisper_small_wavenet.yml", False,
+    ),
+    "V1 Singing · 44.1 kHz": (
+        HQ_CHECKPOINT, "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml", True,
+    ),
+}
+HQ_PRESET = "V1 Singing · 44.1 kHz"
 
 flag_vc = False
 
@@ -42,15 +39,13 @@ prompt_condition, mel2, style2 = None, None, None
 reference_wav_name = ""
 
 prompt_len = 3  # in seconds
-ce_dit_difference = 2.0  # 2 seconds
-prompt_f0_global = None  # store the prompt's F0 across calls
+prompt_f0_median = None
 fp16 = False
 @torch.no_grad()
 def custom_infer(model_set,
                  reference_wav,
                  new_reference_wav_name,
                  input_wav_res,
-                 block_frame_16k,
                  skip_head,
                  skip_tail,
                  return_length,
@@ -62,7 +57,7 @@ def custom_infer(model_set,
                  pitch_shift=0,
                  ):
     # bring in globals so ce_dit_difference etc refer to module-level vars
-    global prompt_condition, mel2, style2, reference_wav_name, prompt_len, ce_dit_difference, prompt_f0_global
+    global prompt_condition, mel2, style2, reference_wav_name, prompt_len, prompt_f0_median
     # unpack model set, including f0_fn
     (model,
      semantic_fn,
@@ -72,14 +67,8 @@ def custom_infer(model_set,
      to_mel,
      mel_fn_args,
     ) = model_set
-    # debug: print raw settings and whether the F0 extractor is present
-    print("[custom_infer] auto_f0_adjust=", auto_f0_adjust, "pitch_shift=", pitch_shift, "f0_fn_exists=", f0_fn is not None)
-    # ensure prompt_f0 is always defined, even if prompt block is skipped
     sr = mel_fn_args["sampling_rate"]
     hop_length = mel_fn_args["hop_size"]
-    if ce_dit_difference != cd_difference:
-        ce_dit_difference = cd_difference
-        print(f"Setting ce_dit_difference to {cd_difference} seconds.")
     if prompt_condition is None or reference_wav_name != new_reference_wav_name or prompt_len != max_prompt_length:
         prompt_len = max_prompt_length
         print(f"Setting max prompt length to {max_prompt_length} seconds.")
@@ -96,81 +85,40 @@ def custom_infer(model_set,
 
         mel2 = to_mel(reference_wav_tensor.unsqueeze(0))
         target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel2.device)
-        # compute and cache prompt F0 for median alignment
-        prompt_f0_global = None
-        if f0_fn:
-            try:
-                # use full waveform vector for prompt F0 extraction
-                raw_prompt = ori_waves_16k.cpu().numpy()
-                prompt_np = f0_fn(raw_prompt, 0.03)
-                prompt_f0_global = torch.from_numpy(prompt_np).to(device)[None]
-            except Exception as e:
-                print(f"[custom_infer] prompt f0_fn error: {e}")
-                prompt_f0_global = None
-        # debug: log prompt F0 existence & shape
-        print(f"[custom_infer] prompt_f0_global exists={prompt_f0_global is not None}, shape={prompt_f0_global.shape if prompt_f0_global is not None else None}")
+        prompt_f0 = None
+        prompt_f0_median = None
+        if f0_fn is not None:
+            prompt_f0 = torch.from_numpy(f0_fn(ori_waves_16k.cpu().numpy(), 0.03))[None]
+            voiced = prompt_f0[prompt_f0 > 1]
+            if voiced.numel():
+                prompt_f0_median = voiced.median()
+            prompt_f0 = prompt_f0.to(device)
         prompt_condition = model.length_regulator(
-            S_ori, ylens=target2_lengths, n_quantizers=3, f0=prompt_f0_global
+            S_ori, ylens=target2_lengths, n_quantizers=3, f0=prompt_f0
         )[0]
-
         reference_wav_name = new_reference_wav_name
 
-    converted_waves_16k = input_wav_res
-    if device.type == "mps":
-        start_event = torch.mps.event.Event(enable_timing=True)
-        end_event = torch.mps.event.Event(enable_timing=True)
-        torch.mps.synchronize()
-    else:
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-        torch.cuda.synchronize()
-
-    start_event.record()
-    S_alt = semantic_fn(converted_waves_16k.unsqueeze(0))
-    end_event.record()
-    if device.type == "mps":
-        torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-    else:
-        torch.cuda.synchronize()  # Wait for the events to be recorded!
-    elapsed_time_ms = start_event.elapsed_time(end_event)
-    print(f"Time taken for semantic_fn: {elapsed_time_ms}ms")
-
-    ce_dit_frame_difference = int(ce_dit_difference * 50)
-    S_alt = S_alt[:, ce_dit_frame_difference:]
-    target_lengths = torch.LongTensor([(skip_head + return_length + skip_tail - ce_dit_frame_difference) / 50 * sr // hop_length]).to(S_alt.device)
-    print(f"target_lengths: {target_lengths}")
-    # compute raw block F0, then median/pitch adjust
+    discarded_frames = round(cd_difference * 50)
+    S_alt = semantic_fn(input_wav_res.unsqueeze(0))[:, discarded_frames:]
+    total_frames = skip_head + return_length + skip_tail - discarded_frames
+    # Round up so the vocoder covers the entire output window plus lookahead.
+    mel_frames = (total_frames * sr + 50 * hop_length - 1) // (50 * hop_length)
+    target_lengths = torch.tensor([mel_frames], device=S_alt.device)
     cond_f0 = None
-    if f0_fn:
-        try:
-            raw_block = converted_waves_16k.cpu().numpy()
-            cond_np = f0_fn(raw_block, 0.03)
-            cond_f0 = torch.from_numpy(cond_np).to(device)[None]
-        except Exception as e:
-            print(f"[custom_infer] block f0_fn error: {e}")
-            cond_f0 = None
-    # debug: log cond_f0 existence & shape
-    print(f"[custom_infer] cond_f0 exists={cond_f0 is not None}, shape={cond_f0.shape if cond_f0 is not None else None}")
-    # debug: show sample cond_f0 values (first 10 frames)
-    if cond_f0 is not None:
-        print("[custom_infer] cond_f0 sample first 10:", cond_f0.flatten()[:10])
-        # debug: show non-zero F0 values and their median
-        nonzero = cond_f0[cond_f0 > 1]
-        if nonzero.numel() > 0:
-            print("[custom_infer] non-zero cond_f0 first 10:", nonzero[:10])
-            print("[custom_infer] cond_f0 median (voiced):", nonzero.median())
-    # apply semitone shift to all frames if requested
-    if cond_f0 is not None and pitch_shift != 0:
-        try:
-            print(f"[custom_infer] applying semitone shift of {pitch_shift} to all F0 frames")
-            cond_f0 = adjust_f0_semitones(cond_f0, pitch_shift)
-        except Exception as e:
-            print(f"Warning: failed to apply semitone shift: {e}")
+    if f0_fn is not None:
+        # RMVPE is on a 10 ms grid, while the content encoder uses 20 ms.
+        pitch = torch.from_numpy(f0_fn(input_wav_res.cpu().numpy(), 0.03))
+        pitch = pitch[2 * discarded_frames:2 * (discarded_frames + total_frames)]
+        voiced = pitch > 1
+        if auto_f0_adjust and prompt_f0_median is not None and voiced.any():
+            pitch[voiced] *= prompt_f0_median / pitch[voiced].median()
+        pitch[voiced] *= 2 ** (pitch_shift / 12)
+        cond_f0 = pitch.to(device)[None]
     cond = model.length_regulator(
         S_alt, ylens=target_lengths, n_quantizers=3, f0=cond_f0
     )[0]
     cat_condition = torch.cat([prompt_condition, cond], dim=1)
-    with torch.autocast(device_type=device.type, dtype=torch.float16 if fp16 else torch.float32):
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=fp16):
         vc_target = model.cfm.inference(
             cat_condition,
             torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
@@ -179,19 +127,19 @@ def custom_infer(model_set,
             None,
             n_timesteps=diffusion_steps,
             inference_cfg_rate=inference_cfg_rate,
+            progress=False,
         )
         vc_target = vc_target[:, :, mel2.size(-1) :]
-        print(f"vc_target.shape: {vc_target.shape}")
-        vc_wave = vocoder_fn(vc_target).squeeze()
+    vc_wave = vocoder_fn(vc_target.float()).flatten()
     output_len = return_length * sr // 50
     tail_len = skip_tail * sr // 50
-    output = vc_wave[-output_len - tail_len: -tail_len]
-
-    return output
+    end = vc_wave.numel() - tail_len
+    return vc_wave[end - output_len:end].float()
 
 def load_models(args):
     global fp16
-    fp16 = args.fp16
+    fp16 = args.fp16 and device.type == "cuda"
+    model_dtype = torch.float16 if fp16 else torch.float32
     f0_condition = getattr(args, "f0_condition", False)
     # load RMVPE for singing side if requested
     if f0_condition:
@@ -281,12 +229,13 @@ def load_models(args):
         # whisper
         from transformers import AutoFeatureExtractor, WhisperModel
         whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
+        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=model_dtype).to(device).eval()
         del whisper_model.decoder
         whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
 
         def semantic_fn(waves_16k):
             ori_inputs = whisper_feature_extractor([waves_16k.squeeze(0).cpu().numpy()],
+                                                   sampling_rate=16000,
                                                    return_tensors="pt",
                                                    return_attention_mask=True)
             ori_input_features = whisper_model._mask_input_features(
@@ -312,7 +261,7 @@ def load_models(args):
         hubert_model = HubertModel.from_pretrained(hubert_model_name)
         hubert_model = hubert_model.to(device)
         hubert_model = hubert_model.eval()
-        hubert_model = hubert_model.half()
+        hubert_model = hubert_model.to(dtype=model_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -326,7 +275,7 @@ def load_models(args):
                                                   sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = hubert_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=model_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -342,7 +291,7 @@ def load_models(args):
         wav2vec_model.encoder.layers = wav2vec_model.encoder.layers[:output_layer]
         wav2vec_model = wav2vec_model.to(device)
         wav2vec_model = wav2vec_model.eval()
-        wav2vec_model = wav2vec_model.half()
+        wav2vec_model = wav2vec_model.to(dtype=model_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -356,7 +305,7 @@ def load_models(args):
                                                    sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = wav2vec_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=model_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -388,6 +337,18 @@ def load_models(args):
         mel_fn_args,
     )
 
+def load_live_v2(config_path, checkpoint_path):
+    from hydra.utils import instantiate
+
+    with open(config_path) as config_file:
+        config = yaml.safe_load(config_file)
+    # The live path only needs the timbre model and its wide content encoder.
+    config.update(ar=None, ar_length_regulator=None, content_extractor_narrow=None)
+    wrapper = instantiate(config)
+    wrapper.load_checkpoints(cfm_checkpoint_path=checkpoint_path, timbre_only=True)
+    return wrapper.eval().to(device)
+
+
 def printt(strr, *args):
     if len(args) == 0:
         print(strr)
@@ -400,26 +361,18 @@ class Config:
 
 
 if __name__ == "__main__":
+    import argparse
     import json
-    import multiprocessing
-    import re
-    import threading
     import time
     import traceback
-    from multiprocessing import Queue, cpu_count
-    import argparse
 
-    import librosa
     import numpy as np
     import FreeSimpleGUI as sg
     import sounddevice as sd
-    import torch
     import torch.nn.functional as F
     import torchaudio.transforms as tat
 
 
-    current_dir = os.getcwd()
-    n_cpu = cpu_count()
     class GUIConfig:
         def __init__(self) -> None:
             self.reference_audio_path: str = ""
@@ -440,19 +393,9 @@ if __name__ == "__main__":
             self.sg_input_device: str = ""
             self.sg_output_device: str = ""
             # V2 parameters (defaults match the CLI defaults)
-            self.ar_checkpoint_path: str = ""
-            self.cfm_checkpoint_path: str = ""
-            self.v2_compile: bool = False
             self.v2_intelligibility_cfg_rate: float = 0.7
             self.v2_similarity_cfg_rate: float = 0.7
-            self.v2_top_p: float = 0.9
-            self.v2_temperature: float = 1.0
-            self.v2_repetition_penalty: float = 1.0
-            self.v2_convert_style: bool = False
-            self.v2_anonymization_only: bool = False
-            self.v2_wrapper_config: str = "configs/v2/vc_wrapper.yaml"
             # fine controls for singing (F0-conditioned) V1
-            self.f0_condition: bool = False
             self.auto_f0_adjust: bool = True
             self.pitch_shift: int = 0
 
@@ -469,9 +412,13 @@ if __name__ == "__main__":
             self.input_devices_indices = None
             self.output_devices_indices = None
             self.stream = None
+            self.infer_time = 0
+            self.audio_errors = 0
+            self.stream_error = None
             # Keep args around & discover available checkpoints/configs
             self.args = args
             # build lists of all .pth under ./checkpoints and .yml/.yaml under ./configs
+            os.makedirs("checkpoints", exist_ok=True)
             self.checkpoint_list = sorted(
                 os.path.join("checkpoints", f)
                 for f in os.listdir("checkpoints") if f.endswith(".pth")
@@ -488,67 +435,48 @@ if __name__ == "__main__":
             )
             # do not auto-load at startup; user must click "Load Model"
             self.model_set = None
-            from funasr import AutoModel
-            self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4")
-            self.v2_wrapper = None    # will hold the V2 model once loaded
+            self.v2_wrapper = None
             self.use_v2 = False
             self.update_devices()
             self.launcher()
 
+        @property
+        def settings_path(self):
+            name = "live-hq.json" if self.args.hq else "config.json"
+            return os.path.join("configs", "inuse", name)
+
         def load(self):
+            os.makedirs("configs/inuse", exist_ok=True)
+            data = {
+                "sr_type": "sr_device" if self.args.hq else "sr_model",
+                "block_time": 0.5 if self.args.hq else 0.3,
+                "crossfade_length": 0.04,
+                "extra_time_ce": 2.5,
+                "extra_time": 0.5,
+                "extra_time_right": 0.04,
+                "diffusion_steps": 12 if self.args.hq else 10,
+                "inference_cfg_rate": 0.7,
+                "max_prompt_length": 3.0,
+            }
             try:
-                os.makedirs("configs/inuse", exist_ok=True)
-                if not os.path.exists("configs/inuse/config.json"):
-                    shutil.copy("configs/config.json", "configs/inuse/config.json")
-                with open("configs/inuse/config.json", "r") as j:
-                    data = json.load(j)
-                    data["sr_model"] = data["sr_type"] == "sr_model"
-                    data["sr_device"] = data["sr_type"] == "sr_device"
-                    if data["sg_hostapi"] in self.hostapis:
-                        self.update_devices(hostapi_name=data["sg_hostapi"])
-                        if (
-                            data["sg_input_device"] not in self.input_devices
-                            or data["sg_output_device"] not in self.output_devices
-                        ):
-                            self.update_devices()
-                            data["sg_hostapi"] = self.hostapis[0]
-                            data["sg_input_device"] = self.input_devices[
-                                self.input_devices_indices.index(sd.default.device[0])
-                            ]
-                            data["sg_output_device"] = self.output_devices[
-                                self.output_devices_indices.index(sd.default.device[1])
-                            ]
-                    else:
-                        data["sg_hostapi"] = self.hostapis[0]
-                        data["sg_input_device"] = self.input_devices[
-                            self.input_devices_indices.index(sd.default.device[0])
-                        ]
-                        data["sg_output_device"] = self.output_devices[
-                            self.output_devices_indices.index(sd.default.device[1])
-                        ]
-            except:
-                with open("configs/inuse/config.json", "w") as j:
-                    data = {
-                        "sg_hostapi": self.hostapis[0],
-                        "sg_wasapi_exclusive": False,
-                        "sg_input_device": self.input_devices[
-                            self.input_devices_indices.index(sd.default.device[0])
-                        ],
-                        "sg_output_device": self.output_devices[
-                            self.output_devices_indices.index(sd.default.device[1])
-                        ],
-                        "sr_type": "sr_model",
-                        "block_time": 0.3,
-                        "crossfade_length": 0.04,
-                        "extra_time_ce": 2.5,
-                        "extra_time": 0.5,
-                        "extra_time_right": 0.02,
-                        "diffusion_steps": 10,
-                        "inference_cfg_rate": 0.7,
-                        "max_prompt_length": 3.0,
-                    }
-                    data["sr_model"] = data["sr_type"] == "sr_model"
-                    data["sr_device"] = data["sr_type"] == "sr_device"
+                with open(self.settings_path) as settings:
+                    data.update(json.load(settings))
+            except (OSError, ValueError):
+                pass
+            hostapi = data.get("sg_hostapi")
+            if hostapi not in self.hostapis:
+                hostapi = self.hostapis[0]
+            self.update_devices(hostapi_name=hostapi)
+            data["sg_hostapi"] = hostapi
+            for key, names, indices, default in (
+                ("sg_input_device", self.input_devices, self.input_devices_indices, sd.default.device[0]),
+                ("sg_output_device", self.output_devices, self.output_devices_indices, sd.default.device[1]),
+            ):
+                if data.get(key) not in names:
+                    index = indices.index(default) if default in indices else 0
+                    data[key] = names[index] if names else ""
+            data["sr_model"] = data["sr_type"] == "sr_model"
+            data["sr_device"] = not data["sr_model"]
             return data
 
         def launcher(self):
@@ -559,14 +487,28 @@ if __name__ == "__main__":
                 # --- MODEL TYPE RADIO ---
                 [
                     sg.Radio("Use V1 model", "model_type", key="use_v1", default=True, enable_events=True),
-                    sg.Radio("Use V2 model", "model_type", key="use_v2", default=False, enable_events=True),
+                    sg.Radio("V2 timbre conversion", "model_type", key="use_v2", default=False, enable_events=True),
                 ],
 
                 # --- V1 Model Selection (only meaningful if use_v1) ---
                 [
-                    sg.Frame(
-                        title="V1 Model Selection",
+                    sg.pin(sg.Frame(
+                        title="V1 Model Selection", key="v1_model_frame",
                         layout=[
+                            [
+                                sg.Text("Preset"),
+                                sg.Combo(
+                                    ["Custom", *V1_PRESETS],
+                                    default_value=(
+                                        HQ_PRESET if self.args.hq and not self.args.checkpoint_path
+                                        else "Custom" if self.args.checkpoint_path
+                                        else next(iter(V1_PRESETS))
+                                    ),
+                                    key="v1_preset",
+                                    readonly=True,
+                                    size=(32, 1),
+                                ),
+                            ],
                             [
                                 sg.Text("Checkpoint (.pth):"),
                                 sg.Combo(
@@ -587,16 +529,16 @@ if __name__ == "__main__":
                             ],
                             [
                                 sg.Checkbox(
-                                    "Use F0 conditioning (singing)",
+                                    "Use F0 conditioning for custom model",
                                     key="f0_condition",
-                                    default=False
+                                    default=self.args.hq
                                 ),
                             ],
                             [
                                 sg.Checkbox(
                                     "Auto F0 adjust",
                                     key="auto_f0_adjust",
-                                    default=True,
+                                    default=not self.args.hq,
                                     tooltip="Roughly match pitch level to reference when F0-conditioned"
                                 ),
                             ],
@@ -614,7 +556,7 @@ if __name__ == "__main__":
                                 ),
                             ],
                         ],
-                    )
+                    ))
                 ],
 
                 # --- V2 Model Selection (only meaningful if use_v2) ---
@@ -623,14 +565,9 @@ if __name__ == "__main__":
                         title="V2 Model Selection",
                         layout=[
                             [
-                                sg.Text("AR checkpoint (.pth):"),
-                                sg.Input(key="ar_checkpoint_path", size=(45,1)),
-                                sg.FileBrowse(file_types=[("PTH Files","*.pth")]),
-                            ],
-                            [
                                 sg.Text("CFM checkpoint (.pth):"),
                                 sg.Input(key="cfm_checkpoint_path", size=(45,1)),
-                                sg.FileBrowse(file_types=[("PTH Files","*.pth")]),
+                                sg.FileBrowse(target="cfm_checkpoint_path", file_types=[("PTH Files", "*.pth")]),
                             ],
                             [
                                 sg.Text("Wrapper config:"),
@@ -640,9 +577,6 @@ if __name__ == "__main__":
                                     default_value=self.v2_config_list[0] if self.v2_config_list else "",
                                     size=(50,1),
                                 ),
-                            ],
-                            [
-                                sg.Checkbox("Compile model", key="v2_compile", default=False)
                             ],
                         ],
                         key="v2_model_frame",
@@ -657,10 +591,6 @@ if __name__ == "__main__":
                         layout=[
                             [sg.Text("Intelligibility CFG rate:"), sg.Slider(range=(0.0,1.0), default_value=0.7, resolution=0.1, orientation="h", key="v2_intelligibility_cfg_rate", enable_events=True)],
                             [sg.Text("Similarity CFG rate:"), sg.Slider(range=(0.0,1.0), default_value=0.7, resolution=0.1, orientation="h", key="v2_similarity_cfg_rate", enable_events=True)],
-                            [sg.Text("Top-p:"), sg.Slider(range=(0.0,1.0), default_value=0.9, resolution=0.01, orientation="h", key="v2_top_p", enable_events=True)],
-                            [sg.Text("Temperature:"), sg.Slider(range=(0.1,2.0), default_value=1.0, resolution=0.1, orientation="h", key="v2_temperature", enable_events=True)],
-                            [sg.Text("Repetition penalty:"), sg.Slider(range=(0.5,2.0), default_value=1.0, resolution=0.1, orientation="h", key="v2_repetition_penalty", enable_events=True)],
-                            [sg.Checkbox("Convert style/emotion", key="v2_convert_style", default=False), sg.Checkbox("Anonymization only", key="v2_anonymization_only", default=False)],
                         ],
                         key="v2_params_frame",
                         visible=False
@@ -881,103 +811,86 @@ if __name__ == "__main__":
                         default=True,
                         enable_events=True,
                     ),
-                    sg.Text("Algorithm delay (ms):"),
+                    sg.Text("Estimated delay (ms):"),
                     sg.Text("0", key="delay_time"),
-                    sg.Text("Inference time (ms):"),
+                    sg.Text("Processing / block (ms):"),
                     sg.Text("0", key="infer_time"),
+                    sg.Text("Audio overruns:"),
+                    sg.Text("0", key="audio_errors"),
                 ],
             ]
-            # wrap layout in scrollable column to maintain static window size and display scrollbars for extra content
-            main_col = sg.Column(layout, expand_x=True, expand_y=True)
-            self.window = sg.Window("Seed‑VC – GUI", [[main_col]], size=(1000, 1100), finalize=True, resizable=True)
+            main_col = sg.Column(layout, key="main_col", scrollable=True, vertical_scroll_only=True, expand_x=True, expand_y=True)
+            screen_width, screen_height = sg.Window.get_screen_size()
+            size = (min(980, screen_width - 50), min(900, screen_height - 100))
+            self.window = sg.Window("Seed-VC Live", [[main_col]], size=size, finalize=True, resizable=True)
             self.event_handler()
 
         def event_handler(self):
             global flag_vc
             while True:
-                event, values = self.window.read()
+                event, values = self.window.read(timeout=200)
+                if self.stream_error:
+                    error, self.stream_error = self.stream_error, None
+                    self.stop_stream()
+                    sg.popup_error(error)
+                if event == sg.TIMEOUT_EVENT:
+                    if flag_vc:
+                        self.window["infer_time"].update(
+                            f"{self.infer_time} / {1000 * self.block_frame / self.gui_config.samplerate:.0f}"
+                        )
+                        self.window["audio_errors"].update(self.audio_errors)
+                    continue
                 if event == sg.WINDOW_CLOSED:
                     self.stop_stream()
                     exit()
 
                 # track which model type was selected
                 if event in ["use_v1", "use_v2"]:
+                    self.stop_stream()
                     self.use_v2 = values.get("use_v2", False)
                     self.window["v2_model_frame"].update(visible=self.use_v2)
                     self.window["v2_params_frame"].update(visible=self.use_v2)
+                    self.window["v1_model_frame"].update(visible=not self.use_v2)
+                    self.window["main_col"].contents_changed()
                     continue
 
                 # --- LOAD MODEL BUTTON HANDLER ---
                 if event == "load_model":
-                    # sync use_v2 so start_vc() will skip the V1 branch
-                    self.use_v2 = values.get("use_v2", False)
-                    # store V2 settings into gui_config
-                    self.gui_config.ar_checkpoint_path        = values["ar_checkpoint_path"]
-                    self.gui_config.cfm_checkpoint_path       = values["cfm_checkpoint_path"]
-                    self.gui_config.v2_compile                = values["v2_compile"]
-                    self.gui_config.v2_intelligibility_cfg_rate = values["v2_intelligibility_cfg_rate"]
-                    self.gui_config.v2_similarity_cfg_rate      = values["v2_similarity_cfg_rate"]
-                    self.gui_config.v2_top_p                     = values["v2_top_p"]
-                    self.gui_config.v2_temperature               = values["v2_temperature"]
-                    self.gui_config.v2_repetition_penalty        = values["v2_repetition_penalty"]
-                    self.gui_config.v2_convert_style             = values["v2_convert_style"]
-                    self.gui_config.v2_anonymization_only        = values["v2_anonymization_only"]
-                    self.gui_config.v2_wrapper_config             = values["v2_wrapper_config"]
-                    # propagate V1 F0 settings
-                    self.gui_config.f0_condition = values.get("f0_condition", False)
-                    self.gui_config.auto_f0_adjust = values.get("auto_f0_adjust", True)
-                    self.gui_config.pitch_shift = int(values.get("pitch_shift", 0))
-                    self.args.f0_condition = self.gui_config.f0_condition
-                    self.args.auto_f0_adjust = self.gui_config.auto_f0_adjust
-                    self.args.pitch_shift = self.gui_config.pitch_shift
-
-                    # decide which model to load
-                    if values["use_v2"]:
-                        # unload any old stream
-                        was_running = flag_vc
-                        self.stop_stream()
-                        # clear old v1 cache
-                        global prompt_condition, mel2, style2, reference_wav_name
-                        prompt_condition = mel2 = style2 = None
-                        reference_wav_name = ""
-                        # free GPU
-                        if device.type=="mps": torch.mps.empty_cache()
-                        else:                torch.cuda.empty_cache()
-
-                        # ensure gui_config.samplerate is defined (default to device rate)
-                        self.gui_config.samplerate = self.get_device_samplerate()
-
-                        # build a fresh V2 wrapper
-                        self.v2_wrapper = load_v2_models(argparse.Namespace(
-                            ar_checkpoint_path   = self.gui_config.ar_checkpoint_path,
-                            cfm_checkpoint_path  = self.gui_config.cfm_checkpoint_path,
-                            config_path          = self.gui_config.v2_wrapper_config,
-                            compile               = self.gui_config.v2_compile,
-                            diffusion_steps       = self.gui_config.diffusion_steps,
-                            length_adjust         = self.gui_config.extra_time_ce/self.gui_config.extra_time,
-                            intelligebility_cfg_rate = self.gui_config.v2_intelligibility_cfg_rate,
-                            similarity_cfg_rate      = self.gui_config.v2_similarity_cfg_rate,
-                            top_p                 = self.gui_config.v2_top_p,
-                            temperature           = self.gui_config.v2_temperature,
-                            repetition_penalty    = self.gui_config.v2_repetition_penalty,
-                            convert_style         = self.gui_config.v2_convert_style,
-                            anonymization_only    = self.gui_config.v2_anonymization_only,
-                        ))
-                        sg.popup("V2 model loaded")
-                        if was_running:
-                            self.start_vc()
-                    else:
-                        # load the old V1 pipeline
-                        print(f"[GUI] V1 model loaded with f0_condition={self.gui_config.f0_condition}, auto_f0_adjust={self.gui_config.auto_f0_adjust}, pitch_shift={self.gui_config.pitch_shift}")
-                        cp = values["checkpoint_dropdown"]
-                        cf = values["config_dropdown"]
-                        self.args.checkpoint_path = cp
-                        self.args.config_path     = cf
-                        self.model_set = load_models(self.args)
-                        sg.popup("V1 model loaded")
+                    self.stop_stream()
+                    global prompt_condition, mel2, style2, reference_wav_name
+                    prompt_condition = mel2 = style2 = None
+                    reference_wav_name = ""
+                    self.use_v2 = values["use_v2"]
+                    self.model_set = self.v2_wrapper = None
+                    self.gui_config.auto_f0_adjust = values["auto_f0_adjust"]
+                    self.gui_config.pitch_shift = int(values["pitch_shift"])
+                    try:
+                        if self.use_v2:
+                            self.v2_wrapper = load_live_v2(
+                                values["v2_wrapper_config"],
+                                values["cfm_checkpoint_path"].strip() or None,
+                            )
+                        else:
+                            load_args = argparse.Namespace(**vars(self.args))
+                            preset = V1_PRESETS.get(values["v1_preset"])
+                            if preset:
+                                checkpoint, config, load_args.f0_condition = preset
+                                load_args.checkpoint_path = load_custom_model_from_hf("Plachta/Seed-VC", checkpoint)
+                                load_args.config_path = os.path.join("configs", "presets", config)
+                            else:
+                                load_args.checkpoint_path = values["checkpoint_dropdown"]
+                                load_args.config_path = values["config_dropdown"]
+                                load_args.f0_condition = values["f0_condition"]
+                            self.model_set = load_models(load_args)
+                    except Exception as exc:
+                        traceback.print_exc()
+                        sg.popup_error(f"Model load failed: {exc}")
+                        continue
+                    sg.popup("Model loaded")
                     continue
 
                 if event == "reload_devices" or event == "sg_hostapi":
+                    self.stop_stream()
                     self.gui_config.sg_hostapi = values["sg_hostapi"]
                     self.update_devices(hostapi_name=values["sg_hostapi"])
                     if self.gui_config.sg_hostapi not in self.hostapis:
@@ -994,15 +907,22 @@ if __name__ == "__main__":
                         value=self.gui_config.sg_input_device
                     )
                     if self.gui_config.sg_output_device not in self.output_devices:
-                        self.gui_config.sg_output_device = self.output_devices[0]
+                        self.gui_config.sg_output_device = next(iter(self.output_devices), "")
                     self.window["sg_output_device"].Update(values=self.output_devices)
                     self.window["sg_output_device"].Update(
                         value=self.gui_config.sg_output_device
                     )
                 if event == "start_vc" and not flag_vc:
-                    if self.set_values(values) == True:
-                        printt("cuda_is_available: %s", torch.cuda.is_available())
+                    try:
+                        if not self.set_values(values):
+                            continue
                         self.start_vc()
+                    except Exception as exc:
+                        self.stop_stream()
+                        traceback.print_exc()
+                        sg.popup_error(f"Could not start audio: {exc}")
+                        continue
+                    if self.stream is not None:
                         settings = {
                             "reference_audio_path": values["reference_audio_path"],
                             # "index_path": values["index_path"],
@@ -1026,17 +946,16 @@ if __name__ == "__main__":
                             "extra_time": values["extra_time"],
                             "extra_time_right": values["extra_time_right"],
                         }
-                        with open("configs/inuse/config.json", "w") as j:
+                        with open(self.settings_path, "w") as j:
                             json.dump(settings, j)
-                        if self.stream is not None:
-                            self.delay_time = (
-                                self.stream.latency[-1]
-                                + values["block_time"]
-                                + values["crossfade_length"]
-                                + values["extra_time_right"]
-                                + 0.01
-                            )
-                        self.window["sr_stream"].update(self.gui_config.samplerate)
+                        self.delay_time = (
+                            sum(self.stream.latency)
+                            + (self.block_frame + self.sola_buffer_frame + self.extra_frame_right)
+                            / self.gui_config.samplerate
+                        )
+                        self.window["sr_stream"].update(
+                            f"{self.model_sample_rate} → {self.gui_config.samplerate} Hz"
+                        )
                         self.window["delay_time"].update(
                             int(np.round(self.delay_time * 1000))
                         )
@@ -1057,9 +976,14 @@ if __name__ == "__main__":
             if len(values["reference_audio_path"].strip()) == 0:
                 sg.popup("Choose an audio file")
                 return False
-            pattern = re.compile("[^\x00-\x7F]+")
-            if pattern.findall(values["reference_audio_path"]):
-                sg.popup("audio file path contains non-ascii characters")
+            if (self.v2_wrapper if self.use_v2 else self.model_set) is None:
+                sg.popup("Load the model before starting voice conversion.")
+                return False
+            if values["extra_time"] > values["extra_time_ce"]:
+                sg.popup("DiT left context must be at most the content encoder left context.")
+                return False
+            if values["sg_input_device"] not in self.input_devices or values["sg_output_device"] not in self.output_devices:
+                sg.popup("Select an available input and output device.")
                 return False
             self.set_devices(values["sg_input_device"], values["sg_output_device"])
             self.gui_config.sg_hostapi = values["sg_hostapi"]
@@ -1074,6 +998,8 @@ if __name__ == "__main__":
                 ].index(True)
             ]
             self.gui_config.diffusion_steps = values["diffusion_steps"]
+            self.gui_config.v2_intelligibility_cfg_rate = values["v2_intelligibility_cfg_rate"]
+            self.gui_config.v2_similarity_cfg_rate = values["v2_similarity_cfg_rate"]
             self.gui_config.inference_cfg_rate = values["inference_cfg_rate"]
             self.gui_config.max_prompt_length = values["max_prompt_length"]
             self.gui_config.block_time = values["block_time"]
@@ -1088,31 +1014,21 @@ if __name__ == "__main__":
                 torch.mps.empty_cache()
             else:
                 torch.cuda.empty_cache()
-            # ensure gui_config.samplerate is defined (default to device rate)
-            self.gui_config.samplerate = self.get_device_samplerate()
-            # V1: load reference file at model's sr; V2: skip file (streaming)
-            if not self.use_v2:
-                self.reference_wav, _ = librosa.load(
-                    self.gui_config.reference_audio_path,
-                    sr=self.model_set[-1]["sampling_rate"],
-                )
-                model_sr = self.model_set[-1]["sampling_rate"]
-                self.gui_config.samplerate = (
-                    model_sr if self.gui_config.sr_type == "sr_model"
-                    else self.get_device_samplerate()
-                )
-            else:
-                # V2 streaming: if the wrapper's sr != device sr, build a resampler
-                wrapper_sr = getattr(self.v2_wrapper, "sr", None)
-                if wrapper_sr is not None and wrapper_sr != self.gui_config.samplerate:
-                    self.resampler2 = tat.Resample(
-                        orig_freq=wrapper_sr,
-                        new_freq=self.gui_config.samplerate,
-                        dtype=torch.float32,
-                    ).to(self.config.device)
-                else:
-                    self.resampler2 = None
-            self.gui_config.channels = self.get_device_channels()
+            model_sr = self.v2_wrapper.sr if self.use_v2 else self.model_set[-1]["sampling_rate"]
+            self.model_sample_rate = model_sr
+            self.reference_wav, _ = librosa.load(
+                self.gui_config.reference_audio_path,
+                sr=model_sr,
+                duration=self.gui_config.max_prompt_length,
+            )
+            if self.reference_wav.size < model_sr // 4:
+                raise ValueError("Choose a reference at least 0.25 seconds long.")
+            self.gui_config.samplerate = (
+                model_sr if self.gui_config.sr_type == "sr_model" else self.get_device_samplerate()
+            )
+            self.input_channels, self.output_channels = self.get_device_channels()
+            if self.gui_config.samplerate % 50:
+                raise ValueError("Choose an audio sample rate divisible by 50 Hz.")
             self.zc = self.gui_config.samplerate // 50  # block granularity
             self.block_frame = (
                 int(
@@ -1135,7 +1051,7 @@ if __name__ == "__main__":
                 )
                 * self.zc
             )
-            self.sola_buffer_frame = min(self.crossfade_frame, 4 * self.zc)
+            self.sola_buffer_frame = self.crossfade_frame
             self.sola_search_frame = self.zc
             self.extra_frame = (
                 int(
@@ -1166,18 +1082,14 @@ if __name__ == "__main__":
                 device=self.config.device,
                 dtype=torch.float32,
             )  # 2 * 44100 + 0.08 * 44100 + 0.01 * 44100 + 0.25 * 44100
-            self.input_wav_denoise: torch.Tensor = self.input_wav.clone()
             self.input_wav_res: torch.Tensor = torch.zeros(
                 320 * self.input_wav.shape[0] // self.zc,
                 device=self.config.device,
                 dtype=torch.float32,
             )  # input wave 44100 -> 16000
-            self.rms_buffer: np.ndarray = np.zeros(4 * self.zc, dtype="float32")
             self.sola_buffer: torch.Tensor = torch.zeros(
                 self.sola_buffer_frame, device=self.config.device, dtype=torch.float32
             )
-            self.nr_buffer: torch.Tensor = self.sola_buffer.clone()
-            self.output_buffer: torch.Tensor = self.input_wav.clone()
             self.skip_head = self.extra_frame // self.zc
             self.skip_tail = self.extra_frame_right // self.zc
             self.return_length = (
@@ -1203,30 +1115,23 @@ if __name__ == "__main__":
                 new_freq=16000,
                 dtype=torch.float32,
             ).to(self.config.device)
-            # for V1 only: resample from model_sr → device_sr if they differ
-            if not self.use_v2:
-                model_sr = self.model_set[-1]["sampling_rate"]
-                if model_sr != self.gui_config.samplerate:
-                    self.resampler2 = tat.Resample(
-                        orig_freq=model_sr,
-                        new_freq=self.gui_config.samplerate,
-                        dtype=torch.float32,
-                    ).to(self.config.device)
-                else:
-                    self.resampler2 = None
+            self.resampler2 = None
+            if model_sr != self.gui_config.samplerate:
+                self.resampler2 = tat.Resample(model_sr, self.gui_config.samplerate).to(device)
+            if self.use_v2:
+                self.v2_prompt = self.v2_wrapper.prepare_live_prompt(
+                    torch.from_numpy(self.reference_wav).to(device)[None]
+                )
             else:
-                # V2 streaming uses device samplerate; no secondary resampling needed
-                self.resampler2 = None
-            self.vad_cache = {}
-            self.vad_chunk_size = min(500, 1000 * self.gui_config.block_time)
-            self.vad_speech_detected = False
-            self.set_speech_detected_false_at_end_flag = False
+                # Reload conditioning when starting again, including edited reference files.
+                global prompt_condition
+                prompt_condition = None
+            self.render_block()
             self.start_stream()
 
         def start_stream(self):
             global flag_vc
             if not flag_vc:
-                flag_vc = True
                 if (
                     "WASAPI" in self.gui_config.sg_hostapi
                     and self.gui_config.sg_wasapi_exclusive
@@ -1234,113 +1139,46 @@ if __name__ == "__main__":
                     extra_settings = sd.WasapiSettings(exclusive=True)
                 else:
                     extra_settings = None
+                self.audio_errors = 0
                 self.stream = sd.Stream(
                     callback=self.audio_callback,
                     blocksize=self.block_frame,
                     samplerate=self.gui_config.samplerate,
-                    channels=self.gui_config.channels,
+                    channels=(self.input_channels, self.output_channels),
                     dtype="float32",
                     extra_settings=extra_settings,
                 )
                 self.stream.start()
+                flag_vc = True
 
         def stop_stream(self):
             global flag_vc
-            if flag_vc:
-                flag_vc = False
-                if self.stream is not None:
-                    self.stream.abort()
-                    self.stream.close()
+            flag_vc = False
+            if self.stream is not None:
+                try:
+                    self.stream.abort(ignore_errors=True)
+                finally:
+                    self.stream.close(ignore_errors=True)
                     self.stream = None
 
-        def audio_callback(
-            self, indata: np.ndarray, outdata: np.ndarray, frames, times, status
-        ):
-            """
-            Audio block callback function
-            """
-            global flag_vc
-            print(indata.shape)
-            start_time = time.perf_counter()
-            # debug: log current GUI F0 and pitch settings
-            print(f"[audio_callback] f0_condition={self.gui_config.f0_condition}, auto_f0_adjust={self.gui_config.auto_f0_adjust}, pitch_shift={self.gui_config.pitch_shift}")
-            indata = librosa.to_mono(indata.T)
-
-            # VAD first
-            if device.type == "mps":
-                start_event = torch.mps.event.Event(enable_timing=True)
-                end_event = torch.mps.event.Event(enable_timing=True)
-                torch.mps.synchronize()
-            else:
-                start_event = torch.cuda.Event(enable_timing=True)
-                end_event = torch.cuda.Event(enable_timing=True)
-                torch.cuda.synchronize()
-            start_event.record()
-            indata_16k = librosa.resample(indata, orig_sr=self.gui_config.samplerate, target_sr=16000)
-            res = self.vad_model.generate(input=indata_16k, cache=self.vad_cache, is_final=False, chunk_size=self.vad_chunk_size)
-            res_value = res[0]["value"]
-            print(res_value)
-            if len(res_value) % 2 == 1 and not self.vad_speech_detected:
-                self.vad_speech_detected = True
-            elif len(res_value) % 2 == 1 and self.vad_speech_detected:
-                self.set_speech_detected_false_at_end_flag = True
-            end_event.record()
-            if device.type == "mps":
-                torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-            else:
-                torch.cuda.synchronize()  # Wait for the events to be recorded!
-            elapsed_time_ms = start_event.elapsed_time(end_event)
-            print(f"Time taken for VAD: {elapsed_time_ms}ms")
-
-            self.input_wav[: -self.block_frame] = self.input_wav[
-                self.block_frame :
-            ].clone()
-            self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(
-                self.config.device
-            )
-            self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
-                self.block_frame_16k :
-            ].clone()
-            self.input_wav_res[-320 * (indata.shape[0] // self.zc + 1) :] = (
-                torch.from_numpy(librosa.resample(self.input_wav[-indata.shape[0] - 2 * self.zc :].cpu().numpy(), orig_sr=self.gui_config.samplerate, target_sr=16000)[320:])
-            )
-            print(f"preprocess time: {time.perf_counter() - start_time:.2f}")
-            # infer
-            if self.function == "vc" and self.use_v2 and self.v2_wrapper is not None:
-                # V2 streaming: feed your 16k chunk plus the reference path
-                generator = self.v2_wrapper.convert_voice_with_streaming(
-                    input_chunk=indata_16k,
-                    target_audio_path=self.gui_config.reference_audio_path,
-                    diffusion_steps=self.gui_config.diffusion_steps,
-                    length_adjust=self.gui_config.extra_time_ce/self.gui_config.extra_time,
-                    intelligebility_cfg_rate=self.gui_config.v2_intelligibility_cfg_rate,
-                    similarity_cfg_rate=self.gui_config.v2_similarity_cfg_rate,
-                    top_p=self.gui_config.v2_top_p,
-                    temperature=self.gui_config.v2_temperature,
-                    repetition_penalty=self.gui_config.v2_repetition_penalty,
-                    convert_style=self.gui_config.v2_convert_style,
-                    anonymization_only=self.gui_config.v2_anonymization_only,
-                    device=device,
-                    dtype=torch.float16 if fp16 else torch.float32,
-                    stream_output=True
+        @torch.no_grad()
+        def render_block(self):
+            if self.use_v2:
+                wav = self.v2_wrapper.convert_live_timbre(
+                    self.input_wav_res[None],
+                    self.v2_prompt,
+                    round((self.gui_config.extra_time_ce - self.gui_config.extra_time) * 50),
+                    self.return_length,
+                    self.skip_tail,
+                    int(self.gui_config.diffusion_steps),
+                    [self.gui_config.v2_intelligibility_cfg_rate, self.gui_config.v2_similarity_cfg_rate],
                 )
-                # grab the *last* chunk from the generator
-                last_chunk = None
-                for _, (_, audio) in generator:
-                    last_chunk = audio
-                infer_wav = torch.from_numpy(last_chunk).to(device)
-                # if we have a resampler, convert infer_wav (wrapper_sr) → device_sr
-                if self.resampler2 is not None:
-                    # Resampler expects a (1, T) tensor
-                    infer_wav = self.resampler2(infer_wav.unsqueeze(0))[0]
-            elif self.function == "vc" and not self.use_v2:
-                # existing V1 path
-                infer_wav = custom_infer(
+            else:
+                wav = custom_infer(
                     self.model_set,
                     self.reference_wav,
                     self.gui_config.reference_audio_path,
                     self.input_wav_res,
-                    self.block_frame_16k,
                     self.skip_head,
                     self.skip_tail,
                     self.return_length,
@@ -1351,13 +1189,48 @@ if __name__ == "__main__":
                     auto_f0_adjust=self.gui_config.auto_f0_adjust,
                     pitch_shift=self.gui_config.pitch_shift,
                 )
+            if self.resampler2 is not None:
+                wav = self.resampler2(wav)
+            return wav
+
+        def audio_callback(self, indata, outdata, frames, times, status):
+            if status.input_overflow or status.output_underflow:
+                self.audio_errors += 1
+            try:
+                self.process_audio(indata, outdata)
+            except Exception as exc:
+                outdata.fill(0)
+                self.stream_error = f"Audio processing failed: {exc}"
+                traceback.print_exc()
+                raise sd.CallbackAbort from exc
+
+        @torch.no_grad()
+        def process_audio(self, indata, outdata):
+            start_time = time.perf_counter()
+            indata = indata.mean(axis=1)
+            self.input_wav[: -self.block_frame] = self.input_wav[
+                self.block_frame :
+            ].clone()
+            self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(
+                self.config.device
+            )
+            self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
+                self.block_frame_16k :
+            ].clone()
+            # Resample with a block of history to keep the filter continuous.
+            resampled = self.resampler(self.input_wav[-self.block_frame - 2 * self.zc:])
+            resampled_length = self.block_frame_16k + 320
+            self.input_wav_res[-resampled_length:] = resampled[-resampled_length:]
+            # infer
+            if self.function == "vc":
+                infer_wav = self.render_block()
             else:
-                # noise-reduce or passthrough…
-                infer_wav = self.input_wav_denoise[self.extra_frame :].clone()
+                start = self.extra_frame
+                infer_wav = self.input_wav[start:start + self.return_length * self.zc].clone()
 
             # --- SOLA algorithm from https://github.com/yxlllc/DDSP-SVC ---
-            # ensure infer_wav has at least block_frame + sola_buffer_frame samples
-            min_len = self.block_frame + self.sola_buffer_frame
+            # Reserve room for the full playback block, overlap, and alignment search.
+            min_len = self.block_frame + self.sola_buffer_frame + self.sola_search_frame
             if infer_wav.shape[0] < min_len:
                 pad = torch.zeros(
                     min_len - infer_wav.shape[0],
@@ -1383,16 +1256,7 @@ if __name__ == "__main__":
             )
 
             tensor = cor_nom[0, 0] / cor_den[0, 0]
-            if tensor.numel() > 1:  # If tensor has multiple elements
-                if sys.platform == "darwin":
-                    _, sola_offset = torch.max(tensor, dim=0)
-                    sola_offset = sola_offset.item()
-                else:
-                    sola_offset = torch.argmax(tensor, dim=0).item()
-            else:
-                sola_offset = tensor.item()
-
-            print(f"sola_offset = {int(sola_offset)}")
+            sola_offset = torch.argmax(tensor).item()
 
             infer_wav = infer_wav[sola_offset:]
             infer_wav[: self.sola_buffer_frame] *= self.fade_in_window
@@ -1404,21 +1268,13 @@ if __name__ == "__main__":
             ]
             outdata[:] = (
                 infer_wav[: self.block_frame]
-                .repeat(self.gui_config.channels, 1)
+                .repeat(self.output_channels, 1)
                 .t()
                 .cpu()
                 .numpy()
             )
 
-            total_time = time.perf_counter() - start_time
-            if flag_vc:
-                self.window["infer_time"].update(int(total_time * 1000))
-
-            if self.set_speech_detected_false_at_end_flag:
-                self.vad_speech_detected = False
-                self.set_speech_detected_false_at_end_flag = False
-
-            print(f"Infer time: {total_time:.2f}")
+            self.infer_time = round((time.perf_counter() - start_time) * 1000)
 
         def update_devices(self, hostapi_name=None):
             """Get input and output devices."""
@@ -1478,7 +1334,7 @@ if __name__ == "__main__":
             max_output_channels = sd.query_devices(device=sd.default.device[1])[
                 "max_output_channels"
             ]
-            return min(max_input_channels, max_output_channels, 2)
+            return min(max_input_channels, 2), min(max_output_channels, 2)
 
 
     parser = argparse.ArgumentParser()
@@ -1486,8 +1342,10 @@ if __name__ == "__main__":
     parser.add_argument("--config-path", type=str, default=None, help="Path to the vocoder checkpoint")
     parser.add_argument("--fp16", type=str2bool, nargs="?", const=True, help="Whether to use fp16", default=True)
     parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
+    parser.add_argument("--hq", action="store_true", help="Preselect the V1 44.1 kHz singing model")
     args = parser.parse_args()
-    cuda_target = f"cuda:{args.gpu}" if args.gpu else "cuda" 
+
+    cuda_target = f"cuda:{args.gpu}"
 
     if torch.cuda.is_available():
         device = torch.device(cuda_target)

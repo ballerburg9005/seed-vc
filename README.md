@@ -1,8 +1,25 @@
-## Jarod Notes
-This fork adds in:
-- v1 seed-uvit-whisper-small-wavenet and seed-uvit-whisper-base to the **Realtime GUI**
+# Seed-VC Live
 
-I haven't completely fleshed out the implementation of it, there still seem to be some bugs on inference maybe repeating and even though there is an option for v2 models, it doesn't work.  All of the modifications were done with cursor utilizing o4-mini, basing the inference off of the respective app.py files that already work for these models.
+This fork includes microphone conversion with three V1 presets: XLSR Tiny and Whisper Small at 22.05 kHz, and Singing at 44.1 kHz. The singing preset uses the checkpoint named `seed-uvit-whisper-base`, a Whisper-small content encoder, RMVPE pitch conditioning, and BigVGAN. V2 timbre conversion also has a live path. V2 accent and style conversion are available through the file-based tools below.
+
+## Linux setup with an NVIDIA GPU
+
+Run from this checkout. The example creates a separate Python 3.11 environment with Tk and PortAudio. Use the CUDA 12.8 wheels if your NVIDIA driver already supports them.
+
+```bash
+conda create -y -n seedvc-live -c conda-forge python=3.11 pip tk portaudio
+conda activate seedvc-live
+python -m pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-live.txt
+python real-time-gui.py --hq
+```
+
+1. Click **Load Model**. The first load downloads the selected checkpoint and supporting models.
+2. Choose a clean reference WAV, microphone, and headphone output.
+3. Keep **Use device sampling rate** selected if your ALSA devices run at 48 kHz. The singing model generates at 44.1 kHz and the GUI resamples its output to the device rate.
+4. Click **Start Voice Conversion**. The HQ preset starts at 12 diffusion steps with a 500 ms block. Watch **Processing / block (ms)** while speaking. If processing consistently approaches the block length, increase the block length or reduce steps. Stop and restart after changing the block length.
+
+Use `python real-time-gui.py` to start with the faster XLSR preset. Select **Custom** to supply your own V1 checkpoint and config. Pitch auto-adjust shifts each voiced block toward the reference pitch. Leave it off for singing when you want to retain the source melody and pitch.
 
 # Seed-VC
 

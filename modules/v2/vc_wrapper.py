@@ -252,6 +252,7 @@ class VoiceConversionWrapper(torch.nn.Module):
             self,
             cfm_checkpoint_path = None,
             ar_checkpoint_path = None,
+            timbre_only: bool = False,
     ):
         if cfm_checkpoint_path is None:
             cfm_checkpoint_path = load_custom_model_from_hf(
@@ -260,13 +261,6 @@ class VoiceConversionWrapper(torch.nn.Module):
             )
         else:
             print(f"Loading CFM checkpoint from {cfm_checkpoint_path}...")
-        if ar_checkpoint_path is None:
-            ar_checkpoint_path = load_custom_model_from_hf(
-                repo_id=DEFAULT_REPO_ID,
-                model_filename=DEFAULT_AR_CHECKPOINT,
-            )
-        else:
-            print(f"Loading AR checkpoint from {ar_checkpoint_path}...")
         # cfm
         cfm_checkpoint = torch.load(cfm_checkpoint_path, map_location="cpu")
         cfm_length_regulator_state_dict = self.strip_prefix(cfm_checkpoint["net"]['length_regulator'], "module.")
@@ -274,22 +268,30 @@ class VoiceConversionWrapper(torch.nn.Module):
         missing_keys, unexpected_keys = self.cfm.load_state_dict(cfm_state_dict, strict=False)
         missing_keys, unexpected_keys = self.cfm_length_regulator.load_state_dict(cfm_length_regulator_state_dict, strict=False)
 
-        # ar
-        ar_checkpoint = torch.load(ar_checkpoint_path, map_location="cpu")
-        ar_length_regulator_state_dict = self.strip_prefix(ar_checkpoint["net"]['length_regulator'], "module.")
-        ar_state_dict = self.strip_prefix(ar_checkpoint["net"]['ar'], "module.")
-        missing_keys, unexpected_keys = self.ar.load_state_dict(ar_state_dict, strict=False)
-        missing_keys, unexpected_keys = self.ar_length_regulator.load_state_dict(ar_length_regulator_state_dict, strict=False)
+        if not timbre_only:
+            if ar_checkpoint_path is None:
+                ar_checkpoint_path = load_custom_model_from_hf(
+                    repo_id=DEFAULT_REPO_ID,
+                    model_filename=DEFAULT_AR_CHECKPOINT,
+                )
+            else:
+                print(f"Loading AR checkpoint from {ar_checkpoint_path}...")
+            # ar
+            ar_checkpoint = torch.load(ar_checkpoint_path, map_location="cpu")
+            ar_length_regulator_state_dict = self.strip_prefix(ar_checkpoint["net"]['length_regulator'], "module.")
+            ar_state_dict = self.strip_prefix(ar_checkpoint["net"]['ar'], "module.")
+            missing_keys, unexpected_keys = self.ar.load_state_dict(ar_state_dict, strict=False)
+            missing_keys, unexpected_keys = self.ar_length_regulator.load_state_dict(ar_length_regulator_state_dict, strict=False)
 
-        # content extractor
-        content_extractor_narrow_checkpoint_path = load_custom_model_from_hf(
-            repo_id=DEFAULT_CE_REPO_ID,
-            model_filename=DEFAULT_CE_NARROW_CHECKPOINT,
-        )
-        content_extractor_narrow_checkpoint = torch.load(content_extractor_narrow_checkpoint_path, map_location="cpu")
-        self.content_extractor_narrow.load_state_dict(
-            content_extractor_narrow_checkpoint, strict=False
-        )
+            # content extractor
+            content_extractor_narrow_checkpoint_path = load_custom_model_from_hf(
+                repo_id=DEFAULT_CE_REPO_ID,
+                model_filename=DEFAULT_CE_NARROW_CHECKPOINT,
+            )
+            content_extractor_narrow_checkpoint = torch.load(content_extractor_narrow_checkpoint_path, map_location="cpu")
+            self.content_extractor_narrow.load_state_dict(
+                content_extractor_narrow_checkpoint, strict=False
+            )
 
         content_extractor_wide_checkpoint_path = load_custom_model_from_hf(
             repo_id=DEFAULT_CE_REPO_ID,
@@ -329,6 +331,37 @@ class VoiceConversionWrapper(torch.nn.Module):
         feat = torch.stack(feat_list, dim=0)
         style = self.style_encoder(feat, feat_lens)
         return style
+
+    @torch.no_grad()
+    def prepare_live_prompt(self, reference_wave):
+        reference_16k = torchaudio.functional.resample(reference_wave, self.sr, 16000)
+        mel = self.mel_fn(reference_wave)
+        style = self.compute_style(reference_16k)
+        content = self._process_content_features(reference_16k)
+        condition, _ = self.cfm_length_regulator(
+            content, ylens=torch.tensor([mel.size(-1)], device=mel.device)
+        )
+        return condition, mel, style
+
+    @torch.no_grad()
+    def convert_live_timbre(self, audio_16k, prompt, discard_frames, output_frames,
+                            lookahead_frames, steps, cfg_rates):
+        prompt_condition, mel, style = prompt
+        content = self._process_content_features(audio_16k)[:, discard_frames:]
+        audio_frames = audio_16k.size(-1) // 320 - discard_frames
+        hop_units = 50 * self.hop_size
+        mel_frames = (audio_frames * self.sr + hop_units - 1) // hop_units
+        condition, _ = self.cfm_length_regulator(
+            content, ylens=torch.tensor([mel_frames], device=mel.device)
+        )
+        condition = torch.cat([prompt_condition, condition], dim=1)
+        converted = self.cfm.inference(
+            condition, torch.tensor([condition.size(1)], device=mel.device),
+            mel, style, n_timesteps=steps, inference_cfg_rate=cfg_rates, progress=False,
+        )
+        wave = self.vocoder(converted[:, :, mel.size(-1):].float()).flatten()
+        end = wave.numel() - lookahead_frames * self.sr // 50
+        return wave[end - output_frames * self.sr // 50:end]
 
     @torch.no_grad()
     @torch.inference_mode()
