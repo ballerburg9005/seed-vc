@@ -6,6 +6,26 @@ from threading import Event, Thread
 import numpy as np
 
 
+INPUT_CHANNELS = ("Mix", "Left", "Right")
+
+
+def select_mono_input(audio, channel):
+    """Select the mono waveform shared by input monitoring and conversion."""
+    if audio.shape[1] == 1 or channel == "Left":
+        return audio[:, 0]
+    if channel == "Right":
+        return audio[:, 1]
+    return audio.mean(axis=1)
+
+
+def input_peak_label(audio, mono):
+    def format_peak(peak):
+        return f"{20 * np.log10(peak):.0f}" if peak > 1e-5 else "−∞"
+
+    channels = " / ".join(format_peak(peak) for peak in np.max(np.abs(audio), axis=0))
+    return f"{channels} → {format_peak(np.max(np.abs(mono)))} dBFS"
+
+
 class LiveAudio:
     delay_blocks = 1
 

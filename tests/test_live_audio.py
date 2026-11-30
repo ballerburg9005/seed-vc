@@ -4,7 +4,23 @@ from threading import Event
 
 import numpy as np
 
-from modules.live_audio import LiveAudio
+from modules.live_audio import LiveAudio, input_peak_label, select_mono_input
+
+
+class InputChannelTest(unittest.TestCase):
+    def test_individual_channels_remain_audible_when_mix_cancels(self):
+        left = np.array([0.5, -0.5], dtype=np.float32)
+        stereo = np.column_stack((left, -left))
+        mixed = select_mono_input(stereo, "Mix")
+        np.testing.assert_array_equal(select_mono_input(stereo, "Left"), left)
+        np.testing.assert_array_equal(select_mono_input(stereo, "Right"), -left)
+        np.testing.assert_array_equal(mixed, [0, 0])
+        self.assertEqual(input_peak_label(stereo, mixed), "-6 / -6 → −∞ dBFS")
+
+    def test_mono_device_uses_its_only_channel_for_each_selection(self):
+        mono = np.array([[0.2], [0.4]], dtype=np.float32)
+        for choice in ("Mix", "Left", "Right"):
+            np.testing.assert_array_equal(select_mono_input(mono, choice), mono[:, 0])
 
 
 class LiveAudioTest(unittest.TestCase):

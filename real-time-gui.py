@@ -16,7 +16,7 @@ import yaml
 
 from hf_utils import load_custom_model_from_hf
 from modules.commons import build_model, load_checkpoint, recursive_munch, str2bool
-from modules.live_audio import LiveAudio
+from modules.live_audio import INPUT_CHANNELS, LiveAudio, input_peak_label, select_mono_input
 
 device = None
 HQ_CHECKPOINT = "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth"
@@ -415,6 +415,7 @@ if __name__ == "__main__":
             self.stream = None
             self.live_audio = None
             self.infer_time = 0
+            self.input_peak = "—"
             self.audio_errors = 0
             self.stream_error = None
             # Keep args around & discover available checkpoints/configs
@@ -477,6 +478,8 @@ if __name__ == "__main__":
                 if data.get(key) not in names:
                     index = indices.index(default) if default in indices else 0
                     data[key] = names[index] if names else ""
+            if data.get("input_channel") not in INPUT_CHANNELS:
+                data["input_channel"] = INPUT_CHANNELS[0]
             data["sr_model"] = data["sr_type"] == "sr_model"
             data["sr_device"] = not data["sr_model"]
             return data
@@ -659,6 +662,15 @@ if __name__ == "__main__":
                                 ),
                             ],
                             [
+                                sg.Text("Mic channel"),
+                                sg.Combo(
+                                    INPUT_CHANNELS, key="input_channel", readonly=True, enable_events=True,
+                                    default_value=data["input_channel"], size=(8, 1),
+                                ),
+                                sg.Text("Input peak (L / R → selected)"),
+                                sg.Text("—", key="input_peak", size=(24, 1)),
+                            ],
+                            [
                                 sg.Text("Output Device"),
                                 sg.Combo(
                                     self.output_devices,
@@ -797,8 +809,8 @@ if __name__ == "__main__":
                 # --- Start/Stop and function selection ---
                 [
                     sg.Button("Load Model", key="load_model"),
-                    sg.Button("Start Voice Conversion", key="start_vc"),
-                    sg.Button("Stop Voice Conversion", key="stop_vc"),
+                    sg.Button("Start Audio", key="start_vc"),
+                    sg.Button("Stop Audio", key="stop_vc"),
                     sg.Radio(
                         "Input listening",
                         "function",
@@ -844,6 +856,7 @@ if __name__ == "__main__":
                         self.window["infer_time"].update(
                             f"{self.infer_time} / {1000 * self.block_frame / self.gui_config.samplerate:.0f}"
                         )
+                        self.window["input_peak"].update(self.input_peak)
                         self.window["audio_errors"].update(self.audio_errors)
                         self.window["missed_blocks"].update(self.live_audio.missed_blocks)
                     continue
@@ -936,6 +949,7 @@ if __name__ == "__main__":
                             "sg_hostapi": values["sg_hostapi"],
                             "sg_wasapi_exclusive": values["sg_wasapi_exclusive"],
                             "sg_input_device": values["sg_input_device"],
+                            "input_channel": values["input_channel"],
                             "sg_output_device": values["sg_output_device"],
                             "sr_type": ["sr_model", "sr_device"][
                                 [
@@ -959,12 +973,15 @@ if __name__ == "__main__":
                             sum(self.stream.latency)
                             + (
                                 (1 + self.live_audio.delay_blocks) * self.block_frame
-                                + self.sola_buffer_frame + self.sola_search_frame + self.extra_frame_right
+                                + self.conversion_context_frames
                             ) / self.gui_config.samplerate
                         )
-                        self.window["sr_stream"].update(
-                            f"{self.model_sample_rate} → {self.gui_config.samplerate} Hz"
+                        device_rate = self.gui_config.samplerate
+                        rate_label = (
+                            f"{device_rate} Hz" if self.function == "im"
+                            else f"{self.model_sample_rate} → {device_rate} Hz"
                         )
+                        self.window["sr_stream"].update(rate_label)
                         self.window["delay_time"].update(
                             int(np.round(self.delay_time * 1000))
                         )
@@ -972,8 +989,12 @@ if __name__ == "__main__":
                     self.gui_config.diffusion_steps = values["diffusion_steps"]
                 elif event == "inference_cfg_rate":
                     self.gui_config.inference_cfg_rate = values["inference_cfg_rate"]
+                elif event == "input_channel":
+                    self.input_channel = values["input_channel"]
                 elif event in ["vc", "im"]:
-                    self.function = event
+                    if event != self.function:
+                        self.stop_stream()
+                        self.function = event
                 elif event == "pitch_shift":
                     # update pitch shift value when slider moves
                     self.gui_config.pitch_shift = int(values["pitch_shift"])
@@ -982,19 +1003,22 @@ if __name__ == "__main__":
                     self.stop_stream()
 
         def set_values(self, values):
-            if len(values["reference_audio_path"].strip()) == 0:
-                sg.popup("Choose an audio file")
-                return False
-            if (self.v2_wrapper if self.use_v2 else self.model_set) is None:
-                sg.popup("Load the model before starting voice conversion.")
-                return False
-            if values["extra_time"] > values["extra_time_ce"]:
-                sg.popup("DiT left context must be at most the content encoder left context.")
-                return False
+            self.function = "im" if values["im"] else "vc"
+            if self.function == "vc":
+                if len(values["reference_audio_path"].strip()) == 0:
+                    sg.popup("Choose an audio file")
+                    return False
+                if (self.v2_wrapper if self.use_v2 else self.model_set) is None:
+                    sg.popup("Load the model before starting voice conversion.")
+                    return False
+                if values["extra_time"] > values["extra_time_ce"]:
+                    sg.popup("DiT left context must be at most the content encoder left context.")
+                    return False
             if values["sg_input_device"] not in self.input_devices or values["sg_output_device"] not in self.output_devices:
                 sg.popup("Select an available input and output device.")
                 return False
             self.set_devices(values["sg_input_device"], values["sg_output_device"])
+            self.input_channel = values["input_channel"]
             self.gui_config.sg_hostapi = values["sg_hostapi"]
             self.gui_config.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
             self.gui_config.sg_input_device = values["sg_input_device"]
@@ -1019,6 +1043,15 @@ if __name__ == "__main__":
             return True
 
         def start_vc(self):
+            self.input_channels, self.output_channels = self.get_device_channels()
+            self.active_input_channel = None
+            if self.function == "im":
+                self.gui_config.samplerate = self.get_device_samplerate()
+                self.block_frame = round(self.gui_config.samplerate * 0.04)
+                self.conversion_context_frames = 0
+                self.start_stream()
+                return
+
             if device.type == "mps":
                 torch.mps.empty_cache()
             else:
@@ -1035,7 +1068,6 @@ if __name__ == "__main__":
             self.gui_config.samplerate = (
                 model_sr if self.gui_config.sr_type == "sr_model" else self.get_device_samplerate()
             )
-            self.input_channels, self.output_channels = self.get_device_channels()
             if self.gui_config.samplerate % 50:
                 raise ValueError("Choose an audio sample rate divisible by 50 Hz.")
             self.zc = self.gui_config.samplerate // 50  # block granularity
@@ -1082,12 +1114,11 @@ if __name__ == "__main__":
                     )
                     * self.zc
             )
+            self.conversion_context_frames = (
+                self.crossfade_frame + self.sola_search_frame + self.extra_frame_right
+            )
             self.input_wav: torch.Tensor = torch.zeros(
-                self.extra_frame
-                + self.crossfade_frame
-                + self.sola_search_frame
-                + self.block_frame
-                + self.extra_frame_right,
+                self.extra_frame + self.block_frame + self.conversion_context_frames,
                 device=self.config.device,
                 dtype=torch.float32,
             )  # 2 * 44100 + 0.08 * 44100 + 0.01 * 44100 + 0.25 * 44100
@@ -1150,6 +1181,7 @@ if __name__ == "__main__":
                     extra_settings = None
                 self.audio_errors = 0
                 self.infer_time = 0
+                self.input_peak = "—"
                 self.live_audio = LiveAudio(
                     self.process_audio, self.block_frame, self.output_channels, self.gui_config.samplerate
                 )
@@ -1226,11 +1258,19 @@ if __name__ == "__main__":
         @torch.no_grad()
         def process_audio(self, indata, outdata, discontinuity):
             start_time = time.perf_counter()
-            if discontinuity:
+            channel = self.input_channel
+            mono = select_mono_input(indata, channel)
+            self.input_peak = input_peak_label(indata, mono)
+            if self.function == "im":
+                outdata[:] = mono[:, None]
+                self.infer_time = round((time.perf_counter() - start_time) * 1000)
+                return
+            if discontinuity or channel != self.active_input_channel:
                 self.input_wav.zero_()
                 self.input_wav_res.zero_()
                 self.sola_buffer.zero_()
-            indata = indata.mean(axis=1)
+                self.active_input_channel = channel
+            indata = mono
             self.input_wav[: -self.block_frame] = self.input_wav[
                 self.block_frame :
             ].clone()
@@ -1244,12 +1284,7 @@ if __name__ == "__main__":
             resampled = self.resampler(self.input_wav[-self.block_frame - 2 * self.zc:])
             resampled_length = self.block_frame_16k + 320
             self.input_wav_res[-resampled_length:] = resampled[-resampled_length:]
-            # infer
-            if self.function == "vc":
-                infer_wav = self.render_block()
-            else:
-                start = self.extra_frame
-                infer_wav = self.input_wav[start:start + self.return_length * self.zc].clone()
+            infer_wav = self.render_block()
 
             # --- SOLA algorithm from https://github.com/yxlllc/DDSP-SVC ---
             # Reserve room for the full playback block, overlap, and alignment search.
