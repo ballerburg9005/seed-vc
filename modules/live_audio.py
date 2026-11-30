@@ -1,0 +1,86 @@
+"""Hand captured blocks to inference and play each result in its original slot."""
+
+from collections import deque
+from threading import Event, Thread
+
+import numpy as np
+
+
+class LiveAudio:
+    delay_blocks = 1
+
+    def __init__(self, render, frames, channels, samplerate):
+        self.render = render
+        self.output_shape = (frames, channels)
+        self.sequence = 0
+        self.missed_blocks = 0
+        self.error = None
+        self.capture = deque(maxlen=1)
+        self.playback = deque()
+        self.ready = Event()
+        self.stopped = Event()
+        self.thread = Thread(target=self.run, name="seed-vc-inference", daemon=True)
+        self.future = None
+        self.played_audio = False
+        fade_frames = min(frames, max(1, samplerate // 200))
+        self.recovery_fade = np.linspace(0, 1, fade_frames, dtype=np.float32)[:, None]
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stopped.set()
+        self.ready.set()
+        self.thread.join()
+
+    def exchange(self, indata, outdata, input_overflow=False):
+        number = self.sequence
+        target = number - self.delay_blocks
+        result = self.future
+        while result is None or result[0] < target:
+            try:
+                result = self.playback.popleft()
+            except IndexError:
+                result = None
+                break
+
+        if result is not None and result[0] == target:
+            outdata[:] = result[1]
+            if not self.played_audio:
+                outdata[:len(self.recovery_fade)] *= self.recovery_fade
+            self.played_audio = True
+            self.future = None
+        else:
+            self.future = result
+            self.played_audio = False
+            outdata.fill(0)
+            if target >= 0:
+                self.missed_blocks += 1
+
+        self.sequence += 1
+        self.capture.append((number, indata.copy(), input_overflow))
+        self.ready.set()
+
+    def run(self):
+        previous = -1
+        while not self.stopped.is_set():
+            self.ready.wait()
+            self.ready.clear()
+            if self.stopped.is_set():
+                return
+            try:
+                number, audio, input_overflow = self.capture.popleft()
+            except IndexError:
+                continue
+
+            try:
+                out = np.empty(self.output_shape, dtype=np.float32)
+                self.render(audio, out, input_overflow or number != previous + 1)
+            except Exception as exc:
+                self.error = exc
+                return
+            previous = number
+            # Late results can no longer play. The callback also checks the
+            # sequence, covering results that arrive while it is filling a slot.
+            if number + self.delay_blocks >= self.sequence:
+                self.playback.append((number, out))

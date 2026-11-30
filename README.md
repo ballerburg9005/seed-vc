@@ -17,7 +17,7 @@ python real-time-gui.py --hq
 1. Click **Load Model**. The first load downloads the selected checkpoint and supporting models.
 2. Choose a clean reference WAV, microphone, and headphone output.
 3. Keep **Use device sampling rate** selected if your ALSA devices run at 48 kHz. The singing model generates at 44.1 kHz and the GUI resamples its output to the device rate.
-4. Click **Start Voice Conversion**. The HQ preset starts at 12 diffusion steps with a 500 ms block. Watch **Processing / block (ms)** while speaking. If processing consistently approaches the block length, increase the block length or reduce steps. Stop and restart after changing the block length.
+4. Click **Start Voice Conversion**. The HQ preset starts at 12 diffusion steps with a 500 ms block. Watch **Processing / block (ms)** and **Missed blocks** while speaking. Conversion runs in a background thread with one block of playback buffering. A missed deadline plays silence for that slot. If misses keep rising, increase the block length or reduce diffusion steps. Stop and restart after changing the block length. If you hear a whole phrase repeat with zero misses, test with headphones and select the physical microphone as the input rather than a loopback or monitor device.
 
 Use `python real-time-gui.py` to start with the faster XLSR preset. Select **Custom** to supply your own V1 checkpoint and config. Pitch auto-adjust shifts each voiced block toward the reference pitch. Leave it off for singing when you want to retain the source melody and pitch.
 

@@ -16,6 +16,7 @@ import yaml
 
 from hf_utils import load_custom_model_from_hf
 from modules.commons import build_model, load_checkpoint, recursive_munch, str2bool
+from modules.live_audio import LiveAudio
 
 device = None
 HQ_CHECKPOINT = "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema.pth"
@@ -412,6 +413,7 @@ if __name__ == "__main__":
             self.input_devices_indices = None
             self.output_devices_indices = None
             self.stream = None
+            self.live_audio = None
             self.infer_time = 0
             self.audio_errors = 0
             self.stream_error = None
@@ -817,6 +819,8 @@ if __name__ == "__main__":
                     sg.Text("0", key="infer_time"),
                     sg.Text("Audio overruns:"),
                     sg.Text("0", key="audio_errors"),
+                    sg.Text("Missed blocks:"),
+                    sg.Text("0", key="missed_blocks"),
                 ],
             ]
             main_col = sg.Column(layout, key="main_col", scrollable=True, vertical_scroll_only=True, expand_x=True, expand_y=True)
@@ -829,8 +833,10 @@ if __name__ == "__main__":
             global flag_vc
             while True:
                 event, values = self.window.read(timeout=200)
-                if self.stream_error:
-                    error, self.stream_error = self.stream_error, None
+                worker_error = self.live_audio.error if self.live_audio is not None else None
+                if self.stream_error or worker_error is not None:
+                    error = self.stream_error or f"Audio processing failed: {worker_error}"
+                    self.stream_error = None
                     self.stop_stream()
                     sg.popup_error(error)
                 if event == sg.TIMEOUT_EVENT:
@@ -839,6 +845,7 @@ if __name__ == "__main__":
                             f"{self.infer_time} / {1000 * self.block_frame / self.gui_config.samplerate:.0f}"
                         )
                         self.window["audio_errors"].update(self.audio_errors)
+                        self.window["missed_blocks"].update(self.live_audio.missed_blocks)
                     continue
                 if event == sg.WINDOW_CLOSED:
                     self.stop_stream()
@@ -950,8 +957,10 @@ if __name__ == "__main__":
                             json.dump(settings, j)
                         self.delay_time = (
                             sum(self.stream.latency)
-                            + (self.block_frame + self.sola_buffer_frame + self.extra_frame_right)
-                            / self.gui_config.samplerate
+                            + (
+                                (1 + self.live_audio.delay_blocks) * self.block_frame
+                                + self.sola_buffer_frame + self.sola_search_frame + self.extra_frame_right
+                            ) / self.gui_config.samplerate
                         )
                         self.window["sr_stream"].update(
                             f"{self.model_sample_rate} → {self.gui_config.samplerate} Hz"
@@ -1140,6 +1149,11 @@ if __name__ == "__main__":
                 else:
                     extra_settings = None
                 self.audio_errors = 0
+                self.infer_time = 0
+                self.live_audio = LiveAudio(
+                    self.process_audio, self.block_frame, self.output_channels, self.gui_config.samplerate
+                )
+                self.live_audio.start()
                 self.stream = sd.Stream(
                     callback=self.audio_callback,
                     blocksize=self.block_frame,
@@ -1154,12 +1168,17 @@ if __name__ == "__main__":
         def stop_stream(self):
             global flag_vc
             flag_vc = False
-            if self.stream is not None:
-                try:
-                    self.stream.abort(ignore_errors=True)
-                finally:
-                    self.stream.close(ignore_errors=True)
-                    self.stream = None
+            try:
+                if self.stream is not None:
+                    try:
+                        self.stream.abort(ignore_errors=True)
+                    finally:
+                        self.stream.close(ignore_errors=True)
+                        self.stream = None
+            finally:
+                if self.live_audio is not None:
+                    self.live_audio.close()
+                    self.live_audio = None
 
         @torch.no_grad()
         def render_block(self):
@@ -1197,7 +1216,7 @@ if __name__ == "__main__":
             if status.input_overflow or status.output_underflow:
                 self.audio_errors += 1
             try:
-                self.process_audio(indata, outdata)
+                self.live_audio.exchange(indata, outdata, status.input_overflow)
             except Exception as exc:
                 outdata.fill(0)
                 self.stream_error = f"Audio processing failed: {exc}"
@@ -1205,8 +1224,12 @@ if __name__ == "__main__":
                 raise sd.CallbackAbort from exc
 
         @torch.no_grad()
-        def process_audio(self, indata, outdata):
+        def process_audio(self, indata, outdata, discontinuity):
             start_time = time.perf_counter()
+            if discontinuity:
+                self.input_wav.zero_()
+                self.input_wav_res.zero_()
+                self.sola_buffer.zero_()
             indata = indata.mean(axis=1)
             self.input_wav[: -self.block_frame] = self.input_wav[
                 self.block_frame :
